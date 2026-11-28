@@ -57,6 +57,9 @@ crm:
   whatsapp:
     app-secret: ${WA_APP_SECRET:}
     verify-token: ${WA_VERIFY_TOKEN:}
+  exotel:
+    # Shared secret in the Exotel URLs (?k=...). Blank refuses every Exotel request.
+    url-secret: ${EXOTEL_URL_SECRET:}
   whatsapp-api:
     # Outbound sends. Set WA_ACCESS_TOKEN at run time; blank means sends are refused.
     access-token: ${WA_ACCESS_TOKEN:}

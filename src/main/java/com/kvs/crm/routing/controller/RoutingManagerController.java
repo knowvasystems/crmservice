@@ -15,6 +15,9 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
+import com.kvs.crm.web.ApiException;
+
+import java.math.BigDecimal;
 import java.security.Principal;
 import java.time.Clock;
 import java.util.UUID;
@@ -65,10 +68,25 @@ public class RoutingManagerController {
     public ResponseEntity<Void> capacity(@PathVariable UUID userId, @RequestBody CapacityRequest body, Principal principal) {
         UserRef caller = currentUser.require(principal);
         access.requireManager(caller);
+        if ((body.maxActiveLeads() != null && body.maxActiveLeads() < 1) || (body.maxNewPerHour() != null && body.maxNewPerHour() < 1)) {
+            throw ApiException.badRequest("bad_capacity", "Limits must be at least 1");
+        }
+        if (body.weight() != null && !validWeight(body.weight())) {
+            throw ApiException.badRequest("bad_capacity", "Weight must be above 0 and at most 2");
+        }
         int updated = jdbc.update(
                 "UPDATE rep_profile SET max_active_leads = COALESCE(?, max_active_leads), "
                         + "max_new_per_hour = COALESCE(?, max_new_per_hour), weight = COALESCE(?::numeric, weight) WHERE user_id = ?",
                 body.maxActiveLeads(), body.maxNewPerHour(), body.weight(), userId);
         return updated == 0 ? ResponseEntity.notFound().build() : ResponseEntity.noContent().build();
+    }
+
+    private static boolean validWeight(String weight) {
+        try {
+            BigDecimal w = new BigDecimal(weight);
+            return w.signum() > 0 && w.compareTo(new BigDecimal("2")) <= 0;
+        } catch (NumberFormatException e) {
+            return false;
+        }
     }
 }

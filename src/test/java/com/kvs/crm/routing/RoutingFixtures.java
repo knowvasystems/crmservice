@@ -27,6 +27,8 @@ public final class RoutingFixtures {
     /** Removes the leads, conversations and history of earlier tests, and puts every rep back online at default caps */
     public static void cleanLeads(JdbcTemplate jdbc) {
         jdbc.execute("DELETE FROM " + SCHEMA + ".alert");
+        jdbc.execute("DELETE FROM " + SCHEMA + ".call_log");
+        jdbc.execute("DELETE FROM " + SCHEMA + ".task");
         jdbc.execute("DELETE FROM " + SCHEMA + ".bot_session");
         jdbc.execute("DELETE FROM " + SCHEMA + ".messages");
         jdbc.execute("DELETE FROM " + SCHEMA + ".assignment");

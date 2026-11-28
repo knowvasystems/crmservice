@@ -23,6 +23,16 @@ configurations {
 repositories {
     // ms-core and ms-messaging are built from School ERP's coreservice: run ./gradlew publishToMavenLocal there first
     mavenLocal()
+    // CI reads School ERP's libraries from GitHub Packages. Used only when GPR_URL is set.
+    if (System.getenv('GPR_URL')) {
+        maven {
+            url = System.getenv('GPR_URL')
+            credentials {
+                username = System.getenv('GPR_USER')
+                password = System.getenv('GPR_TOKEN')
+            }
+        }
+    }
     mavenCentral()
 }
 
@@ -50,6 +60,14 @@ dependencies {
 
 tasks.named('test') {
     useJUnitPlatform()
+}
+
+// One runnable jar, named app.jar, for the Docker image
+jar {
+    enabled = false
+}
+bootJar {
+    archiveFileName = 'app.jar'
 }
 
 bootRun {

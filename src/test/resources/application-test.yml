@@ -18,8 +18,12 @@ crm:
     # test-only values, used only by the test profile
     app-secret: test-app-secret
     verify-token: test-verify-token
+  exotel:
+    url-secret: test-exotel-secret
   # Tests drive the routing tick, the bot timeouts and the outbound calls themselves
   routing:
     scheduler-enabled: false
   bot:
+    scheduler-enabled: false
+  monitor:
     scheduler-enabled: false

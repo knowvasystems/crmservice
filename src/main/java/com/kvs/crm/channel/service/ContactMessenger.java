@@ -53,6 +53,12 @@ public class ContactMessenger {
                 body, at, at, conversationId);
     }
 
+    /** Sends an approved template (for example a missed-call message) to the contact, in English */
+    public String sendTemplate(UUID contactId, String name, List<String> params) {
+        Target target = target(contactId);
+        return whatsapp.sendTemplate(target.phoneNumberId(), target.to(), name, "en", params);
+    }
+
     private record Target(String phoneNumberId, String to) {
     }
 
