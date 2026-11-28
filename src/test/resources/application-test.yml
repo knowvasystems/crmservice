@@ -1,0 +1,25 @@
+# Tests run against the local wacrm_test database (created by database/deploy-crm-db.ps1 -RecreateDatabase).
+spring:
+  datasource:
+    url: ${TEST_DB_URL:jdbc:postgresql://localhost:5432/wacrm_test}
+    username: ${DB_USERNAME:postgres}
+    password: ${DB_PASSWORD}
+kvs:
+  jwt:
+    # test-only key, used only by the test profile
+    secret: dGVzdC1vbmx5LWNybS1qd3Qta2V5LW5vdC1mb3ItcHJvZHVjdGlvbi0wMTIzNDU2Nzg5
+  # The inbound job is run by the test itself, not by the background worker that would race the assertions
+  jobs:
+    worker:
+      enabled: false
+
+crm:
+  whatsapp:
+    # test-only values, used only by the test profile
+    app-secret: test-app-secret
+    verify-token: test-verify-token
+  # Tests drive the routing tick, the bot timeouts and the outbound calls themselves
+  routing:
+    scheduler-enabled: false
+  bot:
+    scheduler-enabled: false

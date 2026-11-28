@@ -1,0 +1,216 @@
+package com.kvs.crm.channel.service;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.kvs.core.tenancy.TenantContext;
+import com.kvs.crm.contact.entity.Contact;
+import com.kvs.crm.contact.service.ContactService;
+import com.kvs.crm.inbox.entity.Conversation;
+import com.kvs.crm.inbox.entity.Message;
+import com.kvs.crm.inbox.repo.ConversationRepository;
+import com.kvs.crm.inbox.repo.MessageRepository;
+import com.kvs.crm.inbox.service.ConversationService;
+import com.kvs.crm.automation.service.BotService;
+import com.kvs.crm.routing.service.BusinessHours;
+import com.kvs.crm.routing.service.RoutingEngine;
+import com.kvs.crm.sales.service.LeadService;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.time.Clock;
+import java.time.Instant;
+import java.time.format.DateTimeFormatter;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+
+/**
+ * Applies one inbound WhatsApp message or status update. Each call is one transaction on the current tenant's schema.
+ * The sender's advisory lock comes first, so two messages from one customer are applied in order, and a duplicate
+ * delivery (same Meta message ID) is a no-op that changes nothing.
+ */
+@Slf4j
+@Service
+public class WhatsAppInboundProcessor {
+
+    private static final Map<String, Integer> RANK = Map.of("sending", 0, "sent", 1, "delivered", 2, "read", 3);
+
+    private final JdbcTemplate jdbc;
+    private final ContactService contacts;
+    private final ConversationService conversations;
+    private final ConversationRepository conversationRepository;
+    private final MessageRepository messages;
+    private final LeadService leads;
+    private final RoutingEngine routing;
+    private final Clock clock;
+    private final BotService bot;
+    private final BusinessHours hours;
+    private final ContactMessenger messenger;
+
+    public WhatsAppInboundProcessor(JdbcTemplate jdbc, ContactService contacts, ConversationService conversations,
+                                    ConversationRepository conversationRepository, MessageRepository messages, LeadService leads,
+                                    RoutingEngine routing, Clock clock, BotService bot, BusinessHours hours,
+                                    ContactMessenger messenger) {
+        this.jdbc = jdbc;
+        this.contacts = contacts;
+        this.conversations = conversations;
+        this.conversationRepository = conversationRepository;
+        this.messages = messages;
+        this.leads = leads;
+        this.routing = routing;
+        this.clock = clock;
+        this.bot = bot;
+        this.hours = hours;
+        this.messenger = messenger;
+    }
+
+    @Transactional
+    public void inbound(JsonNode message, String profileName) {
+        String messageId = field(message, "id");
+        String from = field(message, "from");
+        String fromUserId = field(message, "from_user_id");
+        String senderKey = from != null ? from : fromUserId;
+        if (messageId == null || senderKey == null) {
+            log.warn("Skipping an inbound WhatsApp message without an id or a sender");
+            return;
+        }
+        // Per tenant and sender. Advisory locks are database-wide, so the tenant is part of the key.
+        jdbc.query("SELECT pg_advisory_xact_lock(hashtext(?))", rs -> null, TenantContext.current() + ":" + senderKey);
+
+        if (messages.existsByMessageId(messageId)) {
+            return; // duplicate delivery: nothing changes
+        }
+
+        Contact contact = contacts.findOrCreate(from, fromUserId, profileName);
+        Conversation conversation = conversations.findOrCreate(contact.getId());
+
+        Content content = Content.of(message);
+        Message stored = new Message();
+        stored.setConversationId(conversation.getId());
+        stored.setSenderType("customer");
+        stored.setContentType(content.type());
+        stored.setContentText(content.text());
+        stored.setMediaUrl(content.mediaUrl());
+        stored.setMediaType(content.mediaType());
+        stored.setInteractiveReplyId(content.replyId());
+        stored.setMessageId(messageId);
+        stored.setStatus("delivered");
+        messages.save(stored);
+
+        Instant now = Instant.now();
+        conversation.setLastMessageText(content.summary());
+        conversation.setLastMessageAt(now);
+        conversation.setLastInboundAt(now);
+        if (conversation.getFirstInboundAt() == null) {
+            conversation.setFirstInboundAt(now);
+        }
+        conversation.setUnreadCount(conversation.getUnreadCount() + 1);
+        conversation.setUpdatedAt(now);
+        conversationRepository.save(conversation);
+
+        Instant at = clock.instant();
+        LeadService.Opened opened = leads.open(contact, conversation.getId(), "WHATSAPP", referralSource(message));
+        if (opened.created()) {
+            // A new lead: the bot qualifies it first (it routes when the bot is done), or routes it now if the bot cannot start
+            conversationRepository.flush(); // the bot and routing read and write these rows with plain SQL
+            if (!hours.isOpen(at)) {
+                afterHoursReply(contact.getId(), conversation.getId(), at);
+            }
+            if (!bot.start(contact.getId(), opened.deal().getId(), conversation.getId(), at)) {
+                routing.route(opened.deal().getId(), Set.of(), "NEW", at);
+            }
+        } else {
+            // A lead that is already open: a reply during a bot session goes to the bot; otherwise nothing happens here
+            bot.onCustomerReply(contact.getId(), content.replyId(), at);
+        }
+    }
+
+    /** Tells the customer when the business next opens. A failed send is logged and never fails the inbound message. */
+    private void afterHoursReply(UUID contactId, UUID conversationId, Instant now) {
+        try {
+            String opening = DateTimeFormatter.ofPattern("EEE d MMM, h:mm a", Locale.ENGLISH)
+                    .format(hours.nextOpening(now).atZone(BusinessHours.ZONE));
+            String body = "Thanks for your message! We are open Mon to Sat, 10:00 AM to 7:00 PM IST. We will reply from " + opening + ".";
+            String metaId = messenger.sendText(contactId, body);
+            messenger.recordBotMessage(conversationId, "text", body, metaId, now);
+        } catch (RuntimeException e) {
+            log.warn("After-hours reply not sent: {}", e.getMessage());
+        }
+    }
+
+    /** Moves a message status forward only, because Meta can deliver status updates out of order. */
+    @Transactional
+    public void status(JsonNode status) {
+        String messageId = field(status, "id");
+        String next = field(status, "status");
+        if (messageId == null || next == null) {
+            return;
+        }
+        messages.findByMessageId(messageId).ifPresent(m -> {
+            if ("failed".equals(next)) {
+                if (!"read".equals(m.getStatus())) {
+                    JsonNode error = status.path("errors").path(0);
+                    m.setStatus("failed");
+                    m.setErrorCode(error.path("code").isInt() ? error.path("code").asInt() : null);
+                    m.setErrorTitle(field(error, "title"));
+                    m.setErrorDetails(field(error, "details"));
+                    messages.save(m);
+                }
+                return;
+            }
+            Integer current = RANK.get(m.getStatus());
+            Integer incoming = RANK.get(next);
+            if (incoming != null && current != null && incoming > current) {
+                m.setStatus(next);
+                messages.save(m);
+            }
+        });
+    }
+
+    private static String referralSource(JsonNode message) {
+        String adId = field(message.path("referral"), "source_id");
+        return adId == null ? null : "ctwa_ad:" + adId;
+    }
+
+    static String field(JsonNode node, String name) {
+        JsonNode value = node.path(name);
+        return value.isMissingNode() || value.isNull() || value.asText().isBlank() ? null : value.asText();
+    }
+
+    /** What a message holds, mapped onto the messages table content types. */
+    record Content(String type, String text, String mediaUrl, String mediaType, String replyId) {
+
+        static Content of(JsonNode message) {
+            String kind = field(message, "type");
+            if (kind == null) {
+                kind = "unknown";
+            }
+            switch (kind) {
+                case "text":
+                    return new Content("text", message.path("text").path("body").asText(null), null, null, null);
+                case "interactive": {
+                    JsonNode interactive = message.path("interactive");
+                    JsonNode reply = interactive.has("button_reply") ? interactive.path("button_reply") : interactive.path("list_reply");
+                    return new Content("interactive", field(reply, "title"), null, null, field(reply, "id"));
+                }
+                case "image":
+                case "document":
+                case "audio":
+                case "video": {
+                    JsonNode media = message.path(kind);
+                    // The media is fetched through the channel later. For now the row keeps Meta's media ID as a link.
+                    return new Content(kind, field(media, "caption"), "meta-media:" + field(media, "id"), field(media, "mime_type"), null);
+                }
+                default:
+                    // Not supported yet: keep the row so the conversation shows that something arrived
+                    return new Content("text", "[" + kind + " message]", null, null, null);
+            }
+        }
+
+        String summary() {
+            return text != null ? text : "[" + type + "]";
+        }
+    }
+}

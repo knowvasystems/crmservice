@@ -1,0 +1,63 @@
+# crmservice. Secrets come from environment variables only; nothing sensitive is committed.
+# Required at run time: DB_PASSWORD and JWT_SECRET (Base64, at least 32 bytes decoded; e.g. openssl rand -base64 48).
+
+spring:
+  application:
+    name: crmservice
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/wacrm}
+    username: ${DB_USERNAME:postgres}
+    password: ${DB_PASSWORD}
+    driver-class-name: org.postgresql.Driver
+    hikari:
+      maximum-pool-size: 5
+      minimum-idle: 1
+  flyway:
+    enabled: false
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: none
+    properties:
+      hibernate:
+        dialect: org.hibernate.dialect.PostgreSQLDialect
+
+server:
+  port: ${SERVER_PORT:8100}
+  servlet:
+    context-path: ${SERVER_CONTEXT_PATH:/crmservice}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+  endpoint:
+    health:
+      probes:
+        enabled: true
+
+kvs:
+  # Read by ms-core's JwtTokenService. School ERP keeps its built-in default; CRM must set this.
+  jwt:
+    secret: ${JWT_SECRET}
+  tenancy:
+    enabled: true
+    # <tenant uuid>=<schema>: tenant acme's uuid and schema acmedata (database/master/02_common_data.sql)
+    schema-map: ${KVS_TENANCY_SCHEMA_MAP:b7e2c0a4-6f1d-4a3e-9c5b-0a0c0ac0ffee=acmedata}
+    common-schema: common
+
+logging:
+  level:
+    root: info
+    com.kvs.crm: debug
+
+# WhatsApp (channel package). Blank means reject: no Meta app means no webhook is accepted.
+crm:
+  whatsapp:
+    app-secret: ${WA_APP_SECRET:}
+    verify-token: ${WA_VERIFY_TOKEN:}
+  whatsapp-api:
+    # Outbound sends. Set WA_ACCESS_TOKEN at run time; blank means sends are refused.
+    access-token: ${WA_ACCESS_TOKEN:}
+    graph-version: ${WA_GRAPH_VERSION:v25.0}

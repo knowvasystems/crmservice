@@ -1,0 +1,64 @@
+package com.kvs.crm.routing.service;
+
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Service;
+
+import java.sql.Timestamp;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.LocalTime;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+
+/** Each rep's status, shift, load and capacity, for the manager's team board */
+@Service
+public class TeamBoard {
+
+    private final JdbcTemplate jdbc;
+
+    public TeamBoard(JdbcTemplate jdbc) {
+        this.jdbc = jdbc;
+    }
+
+    public List<Map<String, Object>> board(Instant now) {
+        var local = now.atZone(BusinessHours.ZONE);
+        Set<UUID> inShift = new HashSet<>(jdbc.queryForList(
+                "SELECT DISTINCT user_id FROM rep_shift WHERE day_of_week = ? AND start_time <= ? AND end_time > ?",
+                UUID.class, local.getDayOfWeek().getValue(),
+                java.sql.Time.valueOf(local.toLocalTime()), java.sql.Time.valueOf(local.toLocalTime())));
+
+        List<Map<String, Object>> rows = jdbc.queryForList(
+                "SELECT u.id, u.name, p.status, p.max_active_leads, p.max_new_per_hour, p.weight, p.last_assigned_at, "
+                        + "(SELECT count(*) FROM deals d WHERE d.assigned_to = u.id AND d.status = 'open') AS active_leads, "
+                        + "(SELECT count(*) FROM assignment a WHERE a.to_user_id = u.id AND a.reason <> 'STICKY' AND a.created_at > ?) AS new_last_hour, "
+                        + "(SELECT min(d.created_at) FROM deals d WHERE d.assigned_to = u.id AND d.status = 'open' AND d.first_response_at IS NULL) AS oldest_unanswered "
+                        + "FROM common.users u JOIN rep_profile p ON p.user_id = u.id "
+                        + "WHERE u.role = 'REP' AND u.active ORDER BY u.name",
+                Timestamp.from(now.minus(Duration.ofHours(1))));
+
+        List<Map<String, Object>> board = new ArrayList<>();
+        for (Map<String, Object> r : rows) {
+            UUID id = (UUID) r.get("id");
+            double capacity = ((Number) r.get("max_active_leads")).doubleValue() * ((Number) r.get("weight")).doubleValue();
+            long active = ((Number) r.get("active_leads")).longValue();
+            Map<String, Object> m = new java.util.LinkedHashMap<>();
+            m.put("userId", id);
+            m.put("name", r.get("name"));
+            m.put("status", r.get("status"));
+            m.put("inShift", inShift.contains(id));
+            m.put("activeLeads", active);
+            m.put("capacity", capacity);
+            m.put("load", capacity <= 0 ? null : active / capacity);
+            m.put("newLastHour", ((Number) r.get("new_last_hour")).longValue());
+            m.put("maxNewPerHour", r.get("max_new_per_hour"));
+            m.put("oldestUnansweredSince", r.get("oldest_unanswered") == null ? null
+                    : ((Timestamp) r.get("oldest_unanswered")).toInstant());
+            board.add(m);
+        }
+        return board;
+    }
+}

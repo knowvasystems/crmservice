@@ -1,0 +1,73 @@
+package com.kvs.crm.channel.service;
+
+import com.kvs.core.tenancy.TenantContext;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Service;
+
+import java.sql.Timestamp;
+import java.time.Instant;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+
+/**
+ * Sends a WhatsApp message to a contact on the tenant's number. Used by the bot and by automatic replies, which run
+ * without a signed-in rep, so there is no 24-hour check here: callers only use it right after a customer message.
+ */
+@Service
+public class ContactMessenger {
+
+    private final JdbcTemplate jdbc;
+    private final WhatsAppClient whatsapp;
+
+    public ContactMessenger(JdbcTemplate jdbc, WhatsAppClient whatsapp) {
+        this.jdbc = jdbc;
+        this.whatsapp = whatsapp;
+    }
+
+    public String sendText(UUID contactId, String body) {
+        Target target = target(contactId);
+        return whatsapp.sendText(target.phoneNumberId(), target.to(), body);
+    }
+
+    public String sendButtons(UUID contactId, String body, List<Map<String, String>> buttons) {
+        Target target = target(contactId);
+        return whatsapp.sendButtons(target.phoneNumberId(), target.to(), body, buttons);
+    }
+
+    public String sendList(UUID contactId, String body, String buttonLabel, List<Map<String, String>> rows) {
+        Target target = target(contactId);
+        return whatsapp.sendList(target.phoneNumberId(), target.to(), body, buttonLabel, rows);
+    }
+
+    /**
+     * Stores a message the system sent (bot or automatic reply) in the conversation, as sender_type 'bot'.
+     * It never counts as the rep's first response.
+     */
+    public void recordBotMessage(UUID conversationId, String contentType, String body, String metaMessageId, Instant now) {
+        String tenant = TenantContext.current().orElseThrow(() -> new IllegalStateException("No tenant in context"));
+        Timestamp at = Timestamp.from(now);
+        jdbc.update("INSERT INTO messages (tenant_id, conversation_id, sender_type, content_type, content_text, message_id, status, created_at) "
+                + "VALUES (?, ?, 'bot', ?, ?, ?, 'sent', ?)", tenant, conversationId, contentType, body, metaMessageId, at);
+        jdbc.update("UPDATE conversations SET last_message_text = ?, last_message_at = ?, updated_at = ? WHERE id = ?",
+                body, at, at, conversationId);
+    }
+
+    private record Target(String phoneNumberId, String to) {
+    }
+
+    private Target target(UUID contactId) {
+        String phone = jdbc.queryForObject("SELECT phone FROM contacts WHERE id = ?", String.class, contactId);
+        String to = phone == null ? "" : phone.replaceAll("[^0-9]", "");
+        if (to.isEmpty()) {
+            throw new IllegalStateException("The contact has no phone number");
+        }
+        String tenant = TenantContext.current().orElseThrow(() -> new IllegalStateException("No tenant in context"));
+        String phoneNumberId = jdbc.queryForList(
+                        "SELECT external_id FROM common.channel_number WHERE provider = 'WHATSAPP' AND tenant_id = ? ORDER BY external_id",
+                        String.class, tenant)
+                .stream().findFirst()
+                .orElseThrow(() -> new IllegalStateException("No WhatsApp number is set up for this tenant"));
+        return new Target(phoneNumberId, to);
+    }
+}

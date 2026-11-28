@@ -1,0 +1,154 @@
+package com.kvs.crm.sales.service;
+
+import com.kvs.crm.auth.service.LeadAccess;
+import com.kvs.crm.auth.service.UserDirectory.UserRef;
+import com.kvs.crm.routing.service.QueueDrain;
+import com.kvs.crm.web.ApiException;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.math.BigDecimal;
+import java.sql.Timestamp;
+import java.time.Instant;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+
+/**
+ * Changes a lead's stage, status, lost reason and details, with the server-side rules from the API doc:
+ * New -> Contacted -> Qualified -> Follow-up <-> Qualified; won or lost from any open stage; won and lost are final,
+ * and a manager may reopen a lead to Follow-up.
+ */
+@Service
+public class LeadStageService {
+
+    static final Map<String, Set<String>> NEXT_STAGES = Map.of(
+            "NEW", Set.of("CONTACTED"),
+            "CONTACTED", Set.of("QUALIFIED"),
+            "QUALIFIED", Set.of("FOLLOW_UP"),
+            "FOLLOW_UP", Set.of("QUALIFIED"));
+
+    /** Fields to change. Null means leave as it is. */
+    public record Patch(String stage, String status, String lostReason, BigDecimal value, String product,
+                        Instant nextFollowUpAt, String notes, Integer version) {
+    }
+
+    private record Current(String status, String stage, int version) {
+    }
+
+    private final JdbcTemplate jdbc;
+    private final LeadAccess access;
+    private final QueueDrain drain;
+
+    public LeadStageService(JdbcTemplate jdbc, LeadAccess access, QueueDrain drain) {
+        this.jdbc = jdbc;
+        this.access = access;
+        this.drain = drain;
+    }
+
+    @Transactional
+    public void patch(UserRef caller, UUID dealId, Patch p, Instant now) {
+        access.requireView(caller, dealId);
+        Current current = jdbc.queryForObject(
+                "SELECT d.status, d.version, s.code AS stage FROM deals d JOIN pipeline_stages s ON s.id = d.stage_id WHERE d.id = ?",
+                (rs, i) -> new Current(rs.getString("status"), rs.getString("stage"), rs.getInt("version")), dealId);
+        if (p.version() != null && p.version() != current.version()) {
+            throw ApiException.conflict("version_conflict", "The lead changed since you opened it. Reload and try again.");
+        }
+
+        String status = current.status();
+        String stage = current.stage();
+        String lostReason = null;
+        boolean reopened = false;
+        boolean closing = false;
+
+        if (p.status() != null) {
+            switch (p.status()) {
+                case "won" -> {
+                    requireOpen(status);
+                    status = "won";
+                    closing = true;
+                }
+                case "lost" -> {
+                    requireOpen(status);
+                    if (p.lostReason() == null || p.lostReason().isBlank()) {
+                        throw ApiException.badRequest("lost_reason_required", "A lost reason is required");
+                    }
+                    if (!knownLostReason(p.lostReason())) {
+                        throw ApiException.badRequest("unknown_lost_reason", "Unknown lost reason: " + p.lostReason());
+                    }
+                    status = "lost";
+                    lostReason = p.lostReason();
+                    closing = true;
+                }
+                case "open" -> {
+                    if (!caller.isManager()) {
+                        throw ApiException.forbidden("managers_only", "Only a manager can reopen a lead");
+                    }
+                    if ("open".equals(status)) {
+                        throw ApiException.conflict("already_open", "The lead is already open");
+                    }
+                    status = "open";
+                    stage = "FOLLOW_UP";
+                    reopened = true;
+                }
+                default -> throw ApiException.badRequest("bad_status", "status must be won, lost or open");
+            }
+        }
+
+        if (p.stage() != null && !p.stage().equals(stage)) {
+            if (reopened) {
+                throw ApiException.badRequest("reopen_stage", "A reopened lead goes to Follow-up");
+            }
+            if (!"open".equals(status)) {
+                throw ApiException.conflict("lead_closed", "A won or lost lead cannot change stage. A manager can reopen it.");
+            }
+            Set<String> allowed = NEXT_STAGES.getOrDefault(stage, Set.of());
+            if (!allowed.contains(p.stage())) {
+                throw ApiException.conflict("bad_transition", stage + " cannot move to " + p.stage());
+            }
+            stage = p.stage();
+        }
+
+        UUID stageId = stageId(stage);
+        Timestamp at = Timestamp.from(now);
+        int updated = jdbc.update(
+                "UPDATE deals SET status = ?, stage_id = ?, lost_reason = ?, "
+                        + "closed_at = CASE WHEN ? THEN ? ELSE NULL END, "
+                        + "value = COALESCE(?, value), product = COALESCE(?, product), notes = COALESCE(?, notes), "
+                        + "next_follow_up_at = COALESCE(?, next_follow_up_at), version = version + 1, updated_at = ? "
+                        + "WHERE id = ? AND version = ?",
+                status, stageId, lostReason, closing, at,
+                p.value(), p.product(), p.notes(), p.nextFollowUpAt() == null ? null : Timestamp.from(p.nextFollowUpAt()),
+                at, dealId, current.version());
+        if (updated == 0) {
+            throw ApiException.conflict("version_conflict", "The lead changed since you opened it. Reload and try again.");
+        }
+        if (reopened || "open".equals(status)) {
+            return;
+        }
+        if (closing) {
+            // Closing clears the first-reply clock and the queue entry, and frees the queue for the next lead
+            jdbc.update("UPDATE lead_routing SET sla_due_at = NULL, queued_at = NULL WHERE deal_id = ?", dealId);
+            drain.drain(now);
+        }
+    }
+
+    private void requireOpen(String status) {
+        if (!"open".equals(status)) {
+            throw ApiException.conflict("lead_closed", "This lead is already " + status);
+        }
+    }
+
+    private boolean knownLostReason(String code) {
+        Boolean known = jdbc.queryForObject("SELECT EXISTS (SELECT 1 FROM lost_reason WHERE code = ?)", Boolean.class, code);
+        return Boolean.TRUE.equals(known);
+    }
+
+    private UUID stageId(String code) {
+        return jdbc.queryForObject(
+                "SELECT s.id FROM pipeline_stages s JOIN pipelines p ON p.id = s.pipeline_id "
+                        + "WHERE p.code = 'LEADS' AND s.code = ?", UUID.class, code);
+    }
+}
