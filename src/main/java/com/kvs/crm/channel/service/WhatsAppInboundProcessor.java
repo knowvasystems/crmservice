@@ -10,6 +10,8 @@ import com.kvs.crm.inbox.repo.ConversationRepository;
 import com.kvs.crm.inbox.repo.MessageRepository;
 import com.kvs.crm.inbox.service.ConversationService;
 import com.kvs.crm.automation.service.BotService;
+import com.kvs.crm.notification.service.LiveEvent;
+import org.springframework.context.ApplicationEventPublisher;
 import com.kvs.crm.routing.service.BusinessHours;
 import com.kvs.crm.routing.service.RoutingEngine;
 import com.kvs.crm.sales.service.LeadService;
@@ -48,11 +50,12 @@ public class WhatsAppInboundProcessor {
     private final BotService bot;
     private final BusinessHours hours;
     private final ContactMessenger messenger;
+    private final ApplicationEventPublisher events;
 
     public WhatsAppInboundProcessor(JdbcTemplate jdbc, ContactService contacts, ConversationService conversations,
                                     ConversationRepository conversationRepository, MessageRepository messages, LeadService leads,
                                     RoutingEngine routing, Clock clock, BotService bot, BusinessHours hours,
-                                    ContactMessenger messenger) {
+                                    ContactMessenger messenger, ApplicationEventPublisher events) {
         this.jdbc = jdbc;
         this.contacts = contacts;
         this.conversations = conversations;
@@ -64,6 +67,7 @@ public class WhatsAppInboundProcessor {
         this.bot = bot;
         this.hours = hours;
         this.messenger = messenger;
+        this.events = events;
     }
 
     @Transactional
@@ -125,6 +129,18 @@ public class WhatsAppInboundProcessor {
             // A lead that is already open: a reply during a bot session goes to the bot; otherwise nothing happens here
             bot.onCustomerReply(contact.getId(), content.replyId(), at);
         }
+        notifyOwner(contact.getId(), conversation.getId());
+    }
+
+    /** Tells the lead's owner, and the managers, that the customer wrote. Sent after the commit, so nothing is sent for a rolled-back message. */
+    private void notifyOwner(UUID contactId, UUID conversationId) {
+        String tenant = TenantContext.current().orElseThrow(() -> new IllegalStateException("No tenant in context"));
+        jdbc.query("SELECT id, assigned_to FROM deals WHERE contact_id = ? AND status = 'open'", rs -> {
+            UUID dealId = rs.getObject("id", UUID.class);
+            UUID owner = rs.getObject("assigned_to", UUID.class);
+            events.publishEvent(LiveEvent.toOwnerAndManagers(tenant, owner, "lead.message",
+                    Map.of("dealId", dealId, "conversationId", conversationId)));
+        }, contactId);
     }
 
     /** Tells the customer when the business next opens. A failed send is logged and never fails the inbound message. */

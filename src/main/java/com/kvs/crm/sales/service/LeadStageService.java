@@ -115,7 +115,7 @@ public class LeadStageService {
         Timestamp at = Timestamp.from(now);
         int updated = jdbc.update(
                 "UPDATE deals SET status = ?, stage_id = ?, lost_reason = ?, "
-                        + "closed_at = CASE WHEN ? THEN ? ELSE NULL END, "
+                        + "closed_at = CASE WHEN CAST(? AS boolean) THEN CAST(? AS timestamptz) ELSE NULL END, "
                         + "value = COALESCE(?, value), product = COALESCE(?, product), notes = COALESCE(?, notes), "
                         + "next_follow_up_at = COALESCE(?, next_follow_up_at), version = version + 1, updated_at = ? "
                         + "WHERE id = ? AND version = ?",

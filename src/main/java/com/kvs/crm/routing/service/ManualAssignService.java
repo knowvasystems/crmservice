@@ -2,6 +2,10 @@ package com.kvs.crm.routing.service;
 
 import com.kvs.core.tenancy.TenantContext;
 import com.kvs.crm.auth.service.UserDirectory.UserRef;
+import com.kvs.crm.notification.service.LiveEvent;
+import org.springframework.context.ApplicationEventPublisher;
+
+import java.util.Map;
 import com.kvs.crm.auth.service.LeadAccess;
 import com.kvs.crm.web.ApiException;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -22,9 +26,12 @@ public class ManualAssignService {
     private final JdbcTemplate jdbc;
     private final LeadAccess access;
 
-    public ManualAssignService(JdbcTemplate jdbc, LeadAccess access) {
+    private final ApplicationEventPublisher events;
+
+    public ManualAssignService(JdbcTemplate jdbc, LeadAccess access, ApplicationEventPublisher events) {
         this.jdbc = jdbc;
         this.access = access;
+        this.events = events;
     }
 
     @Transactional
@@ -56,5 +63,10 @@ public class ManualAssignService {
                 + "ON CONFLICT (deal_id) DO UPDATE SET assigned_at = EXCLUDED.assigned_at, queued_at = NULL", dealId, tenant, at);
         jdbc.update("INSERT INTO assignment (tenant_id, deal_id, from_user_id, to_user_id, reason, note, created_by, created_at) "
                 + "VALUES (?, ?, ?, ?, 'MANUAL', ?, ?, ?)", tenant, dealId, from, toUser, note.trim(), caller.id(), at);
+        Map<String, Object> data = Map.of("dealId", dealId, "reason", note.trim());
+        events.publishEvent(LiveEvent.toOwnerAndManagers(tenant, toUser, "lead.reassigned", data));
+        if (from != null && !from.equals(toUser)) {
+            events.publishEvent(LiveEvent.toRep(tenant, from, "lead.reassigned", data));
+        }
     }
 }

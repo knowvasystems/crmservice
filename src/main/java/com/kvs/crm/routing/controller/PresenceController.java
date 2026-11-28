@@ -3,6 +3,7 @@ package com.kvs.crm.routing.controller;
 import com.kvs.crm.auth.service.UserDirectory;
 import com.kvs.crm.routing.service.PresenceService;
 import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
@@ -54,5 +55,13 @@ public class PresenceController {
         }
         presence.heartbeat(caller.get().id(), clock.instant());
         return ResponseEntity.noContent().build();
+    }
+    @GetMapping
+    public ResponseEntity<Object> me(Principal principal) {
+        var caller = users.byEmail(principal == null ? null : principal.getName());
+        if (caller.isEmpty()) {
+            return ResponseEntity.status(403).body(java.util.Map.of("error", "unknown_user"));
+        }
+        return ResponseEntity.ok(presence.me(caller.get().id(), clock.instant()));
     }
 }

@@ -1,6 +1,10 @@
 package com.kvs.crm.routing.service;
 
 import com.kvs.core.tenancy.TenantContext;
+import com.kvs.crm.notification.service.LiveEvent;
+import org.springframework.context.ApplicationEventPublisher;
+
+import java.util.Map;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
@@ -30,18 +34,36 @@ public class RoutingTick {
     private final RoutingEngine routing;
     private final QueueDrain drain;
 
-    public RoutingTick(JdbcTemplate jdbc, RoutingEngine routing, QueueDrain drain) {
+    private final ApplicationEventPublisher events;
+
+    public RoutingTick(JdbcTemplate jdbc, RoutingEngine routing, QueueDrain drain, ApplicationEventPublisher events) {
         this.jdbc = jdbc;
         this.routing = routing;
         this.drain = drain;
+        this.events = events;
     }
 
     /** Runs in the current tenant's context */
     public void tickTenant(Instant now) {
+        warnBeforeBreach(now);
         reroute(now);
         alertLongQueueWaits(now);
         drain.drain(now);
         sweepSilentReps(now);
+    }
+
+    /** Tells the owner, one minute ahead, that a lead's first-reply deadline is close */
+    private void warnBeforeBreach(Instant now) {
+        String tenant = tenantId();
+        List<UUID[]> soon = jdbc.query(
+                "SELECT r.deal_id, d.assigned_to FROM lead_routing r JOIN deals d ON d.id = r.deal_id "
+                        + "WHERE r.sla_due_at > ? AND r.sla_due_at <= ? AND r.escalated = false "
+                        + "AND d.status = 'open' AND d.assigned_to IS NOT NULL",
+                (rs, i) -> new UUID[]{rs.getObject("deal_id", UUID.class), rs.getObject("assigned_to", UUID.class)},
+                Timestamp.from(now), Timestamp.from(now.plus(Duration.ofMinutes(1))));
+        for (UUID[] lead : soon) {
+            events.publishEvent(LiveEvent.toRep(tenant, lead[1], "lead.sla_warning", Map.of("dealId", lead[0])));
+        }
     }
 
     private void reroute(Instant now) {
@@ -93,8 +115,13 @@ public class RoutingTick {
     }
 
     private void alert(String type, UUID dealId, String message, Instant now) {
-        String tenant = TenantContext.current().orElseThrow(() -> new IllegalStateException("No tenant in context"));
+        String tenant = tenantId();
         jdbc.update("INSERT INTO alert (tenant_id, type, deal_id, message, created_at) VALUES (?, ?, ?, ?, ?)",
                 tenant, type, dealId, message, Timestamp.from(now));
+        events.publishEvent(LiveEvent.toManagers(tenant, "alert.created", Map.of("type", type, "dealId", dealId, "message", message)));
+    }
+
+    private static String tenantId() {
+        return TenantContext.current().orElseThrow(() -> new IllegalStateException("No tenant in context"));
     }
 }

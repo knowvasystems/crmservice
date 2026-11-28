@@ -4,6 +4,8 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
 import java.sql.Timestamp;
+import java.time.Duration;
+import java.util.UUID;
 import java.time.Instant;
 import java.util.Set;
 import java.util.UUID;
@@ -41,5 +43,29 @@ public class PresenceService {
 
     public void heartbeat(UUID userId, Instant now) {
         jdbc.update("UPDATE rep_profile SET last_seen_at = ? WHERE user_id = ?", Timestamp.from(now), userId);
+    }
+    /** The rep's own status, shift, load and capacity. A user with no rep profile gets empty fields. */
+    public java.util.Map<String, Object> me(UUID userId, Instant now) {
+        java.util.List<java.util.Map<String, Object>> rows = jdbc.queryForList(
+                "SELECT p.status, p.max_active_leads, p.max_new_per_hour, p.weight, "
+                        + "(SELECT count(*) FROM deals d WHERE d.assigned_to = p.user_id AND d.status = 'open') AS active_leads, "
+                        + "(SELECT count(*) FROM assignment a WHERE a.to_user_id = p.user_id AND a.reason <> 'STICKY' AND a.created_at > ?) AS new_last_hour "
+                        + "FROM rep_profile p WHERE p.user_id = ?",
+                Timestamp.from(now.minus(Duration.ofHours(1))), userId);
+        java.util.Map<String, Object> out = new java.util.LinkedHashMap<>();
+        if (rows.isEmpty()) {
+            out.put("status", null);
+            return out;
+        }
+        java.util.Map<String, Object> r = rows.get(0);
+        double capacity = ((Number) r.get("max_active_leads")).doubleValue() * ((Number) r.get("weight")).doubleValue();
+        long active = ((Number) r.get("active_leads")).longValue();
+        out.put("status", r.get("status"));
+        out.put("activeLeads", active);
+        out.put("capacity", capacity);
+        out.put("load", capacity <= 0 ? null : active / capacity);
+        out.put("newLastHour", ((Number) r.get("new_last_hour")).longValue());
+        out.put("maxNewPerHour", r.get("max_new_per_hour"));
+        return out;
     }
 }

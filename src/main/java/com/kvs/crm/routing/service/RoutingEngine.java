@@ -3,6 +3,8 @@ package com.kvs.crm.routing.service;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.kvs.core.tenancy.TenantContext;
+import com.kvs.crm.notification.service.LiveEvent;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -32,12 +34,15 @@ public class RoutingEngine {
     private final LoadCalculator loads;
     private final BusinessHours hours;
     private final ObjectMapper json;
+    private final ApplicationEventPublisher events;
 
-    public RoutingEngine(JdbcTemplate jdbc, LoadCalculator loads, BusinessHours hours, ObjectMapper json) {
+    public RoutingEngine(JdbcTemplate jdbc, LoadCalculator loads, BusinessHours hours, ObjectMapper json,
+                         ApplicationEventPublisher events) {
         this.jdbc = jdbc;
         this.loads = loads;
         this.hours = hours;
         this.json = json;
+        this.events = events;
     }
 
     /** reason is NEW, SLA_REROUTE or QUEUE_DRAIN, as the caller knows it. A sticky owner always records STICKY. */
@@ -105,6 +110,8 @@ public class RoutingEngine {
         }
         jdbc.update("UPDATE rep_profile SET last_assigned_at = ? WHERE user_id = ?", Timestamp.from(now), rep.userId());
         insertAssignment(tenant, lead, lead.assignedTo(), rep.userId(), reason, snapshot, now);
+        events.publishEvent(LiveEvent.toRep(tenant, rep.userId(), "lead.assigned",
+                Map.of("dealId", lead.dealId(), "reason", reason)));
         return new RoutingResult(rep.userId(), reason);
     }
 

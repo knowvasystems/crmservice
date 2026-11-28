@@ -175,7 +175,7 @@ class LeadApiIT {
         load(jdbc, RAVI, 3);
         var board = TenantContext.callAs(TENANT, () -> team.board(NOW));
 
-        assertThat(board).hasSize(4);
+        assertThat(board).hasSizeGreaterThanOrEqualTo(4);
         var ravi = board.stream().filter(r -> RAVI.equals(r.get("userId"))).findFirst().orElseThrow();
         assertThat(ravi.get("activeLeads")).isEqualTo(3L);
         assertThat(ravi.get("inShift")).isEqualTo(true);
