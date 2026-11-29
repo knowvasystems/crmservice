@@ -10,8 +10,12 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.client.RestClientException;
+import org.springframework.web.client.RestClientResponseException;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.security.Principal;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -19,6 +23,8 @@ import java.util.UUID;
 @RestController
 @RequestMapping("/api/v1/inbox/conversations")
 public class ConversationController {
+
+    private static final Logger log = LoggerFactory.getLogger(ConversationController.class);
 
     public record SendTextRequest(String text) {
     }
@@ -51,8 +57,52 @@ public class ConversationController {
             return ResponseEntity.status(409).body(Map.of("error", "outside_24h_window", "use", "template"));
         } catch (IllegalStateException e) {
             return ResponseEntity.status(503).body(Map.of("error", e.getMessage()));
+        } catch (RestClientResponseException e) {
+            // Meta refused the send. Keep its code and message (they name no customer) so the rep sees why.
+            MetaRefusal refusal = MetaRefusal.from(e.getResponseBodyAsString());
+            log.warn("WhatsApp send refused by Meta: http={} code={} message={}", e.getStatusCode().value(), refusal.code(), refusal.message());
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("error", "whatsapp_send_failed");
+            body.put("message", refusal.explain());
+            if (refusal.code() != null) {
+                body.put("metaCode", refusal.code());
+            }
+            return ResponseEntity.status(502).body(body);
         } catch (RestClientException e) {
-            return ResponseEntity.status(502).body(Map.of("error", "whatsapp_send_failed"));
+            log.warn("WhatsApp send failed: {}", e.getClass().getSimpleName());
+            return ResponseEntity.status(502).body(Map.of("error", "whatsapp_send_failed",
+                    "message", "WhatsApp could not be reached. Try again."));
+        }
+    }
+
+    /** Meta's error: {"error": {"code", "message", "error_data": {"details"}}} */
+    record MetaRefusal(Integer code, String message) {
+        private static final com.fasterxml.jackson.databind.ObjectMapper JSON = new com.fasterxml.jackson.databind.ObjectMapper();
+
+        static MetaRefusal from(String body) {
+            try {
+                var error = JSON.readTree(body == null ? "" : body).path("error");
+                Integer code = error.path("code").isInt() ? error.path("code").asInt() : null;
+                String details = error.path("error_data").path("details").asText("");
+                String message = !details.isBlank() ? details : error.path("message").asText("");
+                return new MetaRefusal(code, message.isBlank() ? null : message);
+            } catch (Exception e) {
+                return new MetaRefusal(null, null);
+            }
+        }
+
+        /** What the rep sees under "Not delivered" */
+        String explain() {
+            if (code != null && code == 131030) {
+                return "This is a Meta test number: it can only send to the numbers added under API Setup in Meta. Add this customer's number there.";
+            }
+            if (code != null && code == 190) {
+                return "The number's access token has expired. An admin must paste a new one in Settings, WhatsApp.";
+            }
+            if (message != null) {
+                return "WhatsApp refused it: " + message + (code == null ? "" : " (code " + code + ")");
+            }
+            return "WhatsApp refused it." + (code == null ? "" : " Code " + code + ".");
         }
     }
 

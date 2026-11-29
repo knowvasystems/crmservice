@@ -11,6 +11,8 @@ import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -35,6 +37,16 @@ public class UserAdminService {
     @Transactional
     public UUID createRep(UserRef caller, String name, String email, String phone, String password,
                           int maxActiveLeads, int maxNewPerHour, String weight) {
+        return createRep(caller, name, email, phone, password, maxActiveLeads, maxNewPerHour, weight, null);
+    }
+
+    /**
+     * As above, and the rep works at the given branches. Without any, the rep works at the tenant's first branch. A manager
+     * may only give branches they work at themselves.
+     */
+    @Transactional
+    public UUID createRep(UserRef caller, String name, String email, String phone, String password,
+                          int maxActiveLeads, int maxNewPerHour, String weight, List<UUID> branchIds) {
         access.requireManager(caller);
         requireText(name, "name_required", "Name is required");
         requireText(email, "email_required", "Email is required");
@@ -53,7 +65,52 @@ public class UserAdminService {
         jdbc.update("INSERT INTO rep_profile (user_id, tenant_id, max_active_leads, max_new_per_hour, weight, status) "
                         + "VALUES (?, ?, ?, ?, ?::numeric, 'OFFLINE')",
                 id, tenant, maxActiveLeads, maxNewPerHour, weight == null ? "1.00" : weight);
+        setBranches(caller, id, branchIds);
         return id;
+    }
+
+    /**
+     * Replaces the branches a rep or manager works at. Empty or null means the tenant's first branch. A manager can only
+     * give the branches they work at; an admin can give any branch of the tenant.
+     */
+    @Transactional
+    public void setBranches(UserRef caller, UUID userId, List<UUID> branchIds) {
+        access.requireManager(caller);
+        Set<UUID> allowed = branchesOf(caller);
+        List<UUID> wanted;
+        if (branchIds != null && !branchIds.isEmpty()) {
+            wanted = List.copyOf(new java.util.LinkedHashSet<>(branchIds));
+        } else if (allowed != null) {
+            // A manager's rep goes to the manager's own first branch
+            wanted = allowed.stream().sorted().limit(1).toList();
+        } else {
+            wanted = jdbc.queryForList("SELECT id FROM branch ORDER BY created_at LIMIT 1", UUID.class);
+        }
+        if (wanted.isEmpty()) {
+            throw ApiException.badRequest("no_branch", "Create a branch before you add a rep.");
+        }
+        for (UUID branch : wanted) {
+            Integer exists = jdbc.queryForObject("SELECT count(*) FROM branch WHERE id = ? AND active", Integer.class, branch);
+            if (exists == null || exists == 0) {
+                throw ApiException.badRequest("branch_not_found", "That branch doesn't exist, or it is not active.");
+            }
+            if (allowed != null && !allowed.contains(branch)) {
+                throw ApiException.forbidden("branch_not_yours", "You can only give branches you work at yourself.");
+            }
+        }
+        String tenant = tenant();
+        jdbc.update("DELETE FROM user_branch WHERE user_id = ?", userId);
+        for (UUID branch : wanted) {
+            jdbc.update("INSERT INTO user_branch (user_id, branch_id, tenant_id) VALUES (?, ?, ?)", userId, branch, tenant);
+        }
+    }
+
+    /** The branches the caller works at, or null for an admin, who sees every branch. */
+    public Set<UUID> branchesOf(UserRef caller) {
+        if ("ADMIN".equals(caller.role())) {
+            return null;
+        }
+        return new java.util.HashSet<>(jdbc.queryForList("SELECT branch_id FROM user_branch WHERE user_id = ?", UUID.class, caller.id()));
     }
 
     /** A user changes their own password. The current password must be right. */

@@ -1,6 +1,7 @@
 package com.kvs.crm.inbox.service;
 
 import com.kvs.core.tenancy.TenantContext;
+import com.kvs.crm.channel.service.SendingNumber;
 import com.kvs.crm.channel.service.WhatsAppClient;
 import com.kvs.crm.routing.service.RoutingEngine;
 import com.kvs.crm.sales.service.LeadService;
@@ -47,9 +48,11 @@ public class OutboundMessageService {
     private final RoutingEngine routing;
     private final TransactionTemplate tx;
     private final Clock clock;
+    private final SendingNumber sendingNumber;
 
     public OutboundMessageService(JdbcTemplate jdbc, WhatsAppClient whatsapp, LeadService leads, RoutingEngine routing,
-                                  TransactionTemplate tx, Clock clock) {
+                                  TransactionTemplate tx, Clock clock, SendingNumber sendingNumber) {
+        this.sendingNumber = sendingNumber;
         this.jdbc = jdbc;
         this.whatsapp = whatsapp;
         this.leads = leads;
@@ -87,27 +90,21 @@ public class OutboundMessageService {
         if (to.isEmpty()) {
             throw new IllegalStateException("The contact has no phone number");
         }
-        String phoneNumberId = jdbc.queryForList(
-                        "SELECT COALESCE(c.phone_number_id, (SELECT n.external_id FROM common.channel_number n "
-                                + "WHERE n.provider = 'WHATSAPP' AND n.tenant_id = ? ORDER BY n.external_id LIMIT 1)) "
-                                + "FROM conversations c WHERE c.id = ?",
-                        String.class, tenant(), conversationId)
-                .stream().filter(Objects::nonNull).findFirst()
-                .orElseThrow(() -> new IllegalStateException("No WhatsApp number is set up for this tenant"));
+        String phoneNumberId = sendingNumber.forConversation(conversationId);
 
         String metaMessageId = whatsapp.sendText(phoneNumberId, to, body);
-        return tx.execute(status -> store(row.contactId(), conversationId, caller.id(), body, metaMessageId, now));
+        return tx.execute(status -> store(row.contactId(), conversationId, phoneNumberId, caller.id(), body, metaMessageId, now));
     }
 
-    private UUID store(UUID contactId, UUID conversationId, UUID senderId, String body, String metaMessageId, Instant now) {
+    private UUID store(UUID contactId, UUID conversationId, String phoneNumberId, UUID senderId, String body, String metaMessageId, Instant now) {
         Timestamp at = Timestamp.from(now);
         UUID messageId = jdbc.queryForObject(
-                "INSERT INTO messages (tenant_id, conversation_id, sender_type, sender_id, content_type, content_text, message_id, status, created_at) "
-                        + "VALUES (?, ?, 'agent', ?, 'text', ?, ?, 'sent', ?) RETURNING id",
-                UUID.class, tenant(), conversationId, senderId, body, metaMessageId, at);
+                "INSERT INTO messages (tenant_id, conversation_id, phone_number_id, sender_type, sender_id, content_type, content_text, message_id, status, created_at) "
+                        + "VALUES (?, ?, ?, 'agent', ?, 'text', ?, ?, 'sent', ?) RETURNING id",
+                UUID.class, tenant(), conversationId, phoneNumberId, senderId, body, metaMessageId, at);
         jdbc.update("UPDATE conversations SET last_message_text = ?, last_message_at = ?, last_reply_at = ?, updated_at = ? WHERE id = ?",
                 body, at, at, at, conversationId);
-        leads.recordFirstResponse(contactId, now).ifPresent(routing::stopSla);
+        leads.recordFirstResponse(conversationId, now).ifPresent(routing::stopSla);
         return messageId;
     }
     private static String tenant() {

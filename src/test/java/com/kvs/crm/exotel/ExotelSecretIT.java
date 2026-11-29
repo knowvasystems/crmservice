@@ -65,7 +65,7 @@ class ExotelSecretIT {
     void startClean() {
         jdbc.update("DELETE FROM common.channel_secret WHERE provider = 'EXOTEL'");
         jdbc.update("DELETE FROM acmedata.exotel_config");
-        jdbc.update("DELETE FROM common.channel_number WHERE provider = 'EXOTEL' AND external_id IN (?, ?)", EXOPHONE, OTHER_EXOPHONE);
+        jdbc.update("DELETE FROM common.channel_number WHERE provider = 'EXOTEL' AND external_id IN (?, ?)", DIGITS(EXOPHONE), DIGITS(OTHER_EXOPHONE));
         jdbc.update("DELETE FROM acmedata.settings_audit WHERE area = 'exotel'");
         settings.invalidate();
         limiter.reset();
@@ -110,25 +110,27 @@ class ExotelSecretIT {
     }
 
     @Test
-    void anExophoneMustBeInternationalAndReplacesTheOldOne() {
+    void anExophoneMustBeInternationalAndAnotherOneAddsToTheTenant() {
         ApiException bad = catchThrowableOfType(() -> inTenant(() -> exotel.saveExophone(admin, "09900000092")), ApiException.class);
         assertThat(bad.code()).isEqualTo("exophone_not_e164");
 
         inTenant(() -> exotel.saveExophone(admin, EXOPHONE));
         assertThat(inTenant(() -> exotel.view(admin)).exophone()).isEqualTo(EXOPHONE);
-        assertThat(jdbc.queryForObject("SELECT tenant_id FROM common.channel_number WHERE provider = 'EXOTEL' AND external_id = ?", String.class, EXOPHONE))
-                .isEqualTo(TENANT);
+        // The webhooks look the tenant up by the digits of the ExoPhone
+        assertThat(jdbc.queryForObject("SELECT tenant_id FROM common.channel_number WHERE provider = 'EXOTEL' AND external_id = ?", String.class,
+                DIGITS(EXOPHONE))).isEqualTo(TENANT);
 
-        inTenant(() -> exotel.saveExophone(admin, OTHER_EXOPHONE));
-        assertThat(inTenant(() -> exotel.view(admin)).exophone()).isEqualTo(OTHER_EXOPHONE);
-        assertThat(jdbc.queryForObject("SELECT count(*) FROM common.channel_number WHERE provider = 'EXOTEL' AND external_id = ?", Integer.class, EXOPHONE))
-                .isZero();
-        assertThat(jdbc.queryForObject("SELECT count(*) FROM acmedata.exotel_config", Integer.class)).isOne();
+        inTenant(() -> exotel.addExophone(admin, OTHER_EXOPHONE, "Sales line", null));
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM acmedata.exotel_config", Integer.class)).isEqualTo(2);
+    }
+
+    private static String DIGITS(String number) {
+        return number.replaceAll("[^0-9]", "");
     }
 
     @Test
     void anExophoneOwnedByAnotherAccountIsRefused() {
-        jdbc.update("INSERT INTO common.channel_number (provider, external_id, tenant_id) VALUES ('EXOTEL', ?, 'someone-else')", EXOPHONE);
+        jdbc.update("INSERT INTO common.channel_number (provider, external_id, tenant_id) VALUES ('EXOTEL', ?, 'someone-else')", DIGITS(EXOPHONE));
 
         ApiException ex = catchThrowableOfType(() -> inTenant(() -> exotel.saveExophone(admin, EXOPHONE)), ApiException.class);
 

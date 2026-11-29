@@ -24,6 +24,26 @@ public class TeamBoard {
         this.jdbc = jdbc;
     }
 
+    /** Everyone a lead can be assigned to: the reps on the board, then the active managers, who have no capacity */
+    public List<Map<String, Object>> assignees(Instant now) {
+        List<Map<String, Object>> list = new ArrayList<>(board(now));
+        for (Map<String, Object> m : jdbc.queryForList(
+                "SELECT u.id, u.name, (SELECT count(*) FROM deals d WHERE d.assigned_to = u.id AND d.status = 'open') AS active_leads "
+                        + "FROM common.users u WHERE u.role = 'MANAGER' AND u.active ORDER BY u.name")) {
+            Map<String, Object> row = new java.util.LinkedHashMap<>();
+            row.put("userId", m.get("id"));
+            row.put("name", m.get("name"));
+            row.put("role", "MANAGER");
+            row.put("status", null);
+            row.put("inShift", false);
+            row.put("activeLeads", ((Number) m.get("active_leads")).longValue());
+            row.put("capacity", null);
+            row.put("load", null);
+            list.add(row);
+        }
+        return list;
+    }
+
     public List<Map<String, Object>> board(Instant now) {
         var local = now.atZone(BusinessHours.ZONE);
         Set<UUID> inShift = new HashSet<>(jdbc.queryForList(
@@ -40,6 +60,14 @@ public class TeamBoard {
                         + "WHERE u.role = 'REP' AND u.active ORDER BY u.name",
                 Timestamp.from(now.minus(Duration.ofHours(1))));
 
+        // Which branches each rep works at, for the team board's chips and the rep editor
+        Map<UUID, List<Map<String, Object>>> branchesByUser = new java.util.HashMap<>();
+        jdbc.query("SELECT ub.user_id, b.id::text AS id, b.name FROM user_branch ub JOIN branch b ON b.id = ub.branch_id "
+                + "ORDER BY b.created_at", rs -> {
+            branchesByUser.computeIfAbsent(rs.getObject("user_id", UUID.class), k -> new ArrayList<>())
+                    .add(Map.of("id", rs.getString("id"), "name", rs.getString("name")));
+        });
+
         List<Map<String, Object>> board = new ArrayList<>();
         for (Map<String, Object> r : rows) {
             UUID id = (UUID) r.get("id");
@@ -47,6 +75,7 @@ public class TeamBoard {
             long active = ((Number) r.get("active_leads")).longValue();
             Map<String, Object> m = new java.util.LinkedHashMap<>();
             m.put("userId", id);
+            m.put("role", "REP");
             m.put("name", r.get("name"));
             m.put("status", r.get("status"));
             m.put("inShift", inShift.contains(id));
@@ -54,6 +83,7 @@ public class TeamBoard {
             m.put("capacity", capacity);
             m.put("load", capacity <= 0 ? null : active / capacity);
             m.put("newLastHour", ((Number) r.get("new_last_hour")).longValue());
+            m.put("branches", branchesByUser.getOrDefault(id, List.of()));
             m.put("maxNewPerHour", r.get("max_new_per_hour"));
             m.put("oldestUnansweredSince", r.get("oldest_unanswered") == null ? null
                     : ((Timestamp) r.get("oldest_unanswered")).toInstant());

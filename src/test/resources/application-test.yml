@@ -5,6 +5,10 @@ spring:
     username: ${DB_USERNAME:postgres}
     password: ${DB_PASSWORD}
 kvs:
+  # Photos uploaded by UserPhotoIT go under build/, not the dev vault
+  storage:
+    local:
+      base-path: build/test-file-vault
   jwt:
     # test-only key, used only by the test profile
     secret: dGVzdC1vbmx5LWNybS1qd3Qta2V5LW5vdC1mb3ItcHJvZHVjdGlvbi0wMTIzNDU2Nzg5
@@ -23,3 +27,6 @@ crm:
     scheduler-enabled: false
   monitor:
     scheduler-enabled: false
+  booking:
+    # Tests drive the reminder tick themselves (ReminderService)
+    reminders-enabled: false

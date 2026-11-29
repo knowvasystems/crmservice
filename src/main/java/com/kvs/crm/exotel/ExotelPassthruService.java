@@ -82,7 +82,7 @@ public class ExotelPassthruService {
             if (dealId != null && answeredBy != null && !answeredBy.equals(owner)) {
                 moveTo(tenant, dealId, owner, answeredBy, now);
             }
-            leads.recordFirstResponse(contactId, now).ifPresent(routing::stopSla);
+            leads.recordFirstResponse(conversationId, now).ifPresent(routing::stopSla);
             return;
         }
         if (dealId == null) {

@@ -5,10 +5,12 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.kvs.core.messaging.JobContext;
 import com.kvs.core.messaging.JobFailedException;
 import com.kvs.core.messaging.JobHandler;
+import com.kvs.core.tenancy.TenantContext;
 import com.kvs.crm.channel.entity.WebhookEvent;
 import com.kvs.crm.channel.repo.WebhookEventRepository;
 import com.kvs.crm.channel.service.WhatsAppInboundProcessor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 
 import java.time.Instant;
@@ -29,11 +31,14 @@ public class WhatsAppInboundJob implements JobHandler {
     private final WebhookEventRepository events;
     private final WhatsAppInboundProcessor processor;
     private final ObjectMapper json;
+    private final JdbcTemplate jdbc;
 
-    public WhatsAppInboundJob(WebhookEventRepository events, WhatsAppInboundProcessor processor, ObjectMapper json) {
+    public WhatsAppInboundJob(WebhookEventRepository events, WhatsAppInboundProcessor processor, ObjectMapper json,
+                              JdbcTemplate jdbc) {
         this.events = events;
         this.processor = processor;
         this.json = json;
+        this.jdbc = jdbc;
     }
 
     @Override
@@ -61,10 +66,15 @@ public class WhatsAppInboundJob implements JobHandler {
             for (JsonNode entry : root.path("entry")) {
                 for (JsonNode change : entry.path("changes")) {
                     JsonNode value = change.path("value");
+                    String phoneNumberId = value.path("metadata").path("phone_number_id").asText(null);
+                    if (phoneNumberId != null && !ownsNumber(phoneNumberId)) {
+                        // One delivery can carry several numbers, and the job runs once per tenant that owns one of them.
+                        // A change for a number this tenant does not own is another tenant's: skip it here.
+                        continue;
+                    }
                     Map<String, String> names = profileNames(value);
                     for (JsonNode message : value.path("messages")) {
-                        processor.inbound(message, names.get(message.path("from").asText()),
-                                value.path("metadata").path("phone_number_id").asText(null));
+                        processor.inbound(message, names.get(message.path("from").asText()), phoneNumberId);
                     }
                     for (JsonNode status : value.path("statuses")) {
                         processor.status(status);
@@ -97,5 +107,13 @@ public class WhatsAppInboundJob implements JobHandler {
 
     private static String truncate(String s) {
         return s.length() > 500 ? s.substring(0, 500) : s;
+    }
+
+    /** True when the current tenant owns this WhatsApp number (common.channel_number). */
+    private boolean ownsNumber(String phoneNumberId) {
+        String tenant = TenantContext.current().orElse(null);
+        Integer n = jdbc.queryForObject("SELECT count(*) FROM common.channel_number WHERE provider = 'WHATSAPP' AND external_id = ? AND tenant_id = ?",
+                Integer.class, phoneNumberId, tenant);
+        return n != null && n > 0;
     }
 }

@@ -1,5 +1,6 @@
 package com.kvs.crm.analytic;
 
+import com.kvs.crm.routing.service.BusinessHours;
 import com.kvs.crm.web.ApiException;
 import com.kvs.crm.web.CurrentUser;
 import org.springframework.http.ResponseEntity;
@@ -40,6 +41,19 @@ public class AnalyticsController {
             throw ApiException.badRequest("bad_range", "From must be before to");
         }
         return ResponseEntity.ok(kpis.kpis(currentUser.require(principal), start, end));
+    }
+
+    /** Your own numbers for the Me page. days=1 is today (from midnight IST); 7 and 30 are rolling. */
+    @GetMapping("/me")
+    public ResponseEntity<Map<String, Object>> mine(@RequestParam(name = "days", defaultValue = "7") int days, Principal principal) {
+        if (days != 1 && days != 7 && days != 30) {
+            throw ApiException.badRequest("bad_range", "days must be 1, 7 or 30");
+        }
+        Instant end = clock.instant();
+        Instant start = days == 1
+                ? end.atZone(BusinessHours.ZONE).toLocalDate().atStartOfDay(BusinessHours.ZONE).toInstant()
+                : end.minus(Duration.ofDays(days));
+        return ResponseEntity.ok(kpis.mine(currentUser.require(principal), start, end));
     }
 
     private static Instant parse(String value, Instant fallback) {

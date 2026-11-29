@@ -8,6 +8,7 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PatchMapping;
 import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
@@ -30,10 +31,13 @@ public class LeadController {
 
     private final LeadQueryService queries;
     private final LeadStageService stages;
+    private final com.kvs.crm.sales.service.LeadMoveService moves;
     private final CurrentUser currentUser;
     private final Clock clock;
 
-    public LeadController(LeadQueryService queries, LeadStageService stages, CurrentUser currentUser, Clock clock) {
+    public LeadController(LeadQueryService queries, LeadStageService stages, com.kvs.crm.sales.service.LeadMoveService moves,
+                          CurrentUser currentUser, Clock clock) {
+        this.moves = moves;
         this.queries = queries;
         this.stages = stages;
         this.currentUser = currentUser;
@@ -44,11 +48,13 @@ public class LeadController {
     public ResponseEntity<Object> list(@RequestParam(required = false) String scope,
                                        @RequestParam(required = false) String stage,
                                        @RequestParam(required = false) String q,
+                                       @RequestParam(required = false) String branchId,
+                                       @RequestParam(required = false) String sort,
                                        @RequestParam(defaultValue = "0") int page,
                                        @RequestParam(defaultValue = "50") int size,
                                        Principal principal) {
         UserRef caller = currentUser.require(principal);
-        return ResponseEntity.ok(queries.list(caller, scope, stage, q, page, size, clock.instant()));
+        return ResponseEntity.ok(queries.list(caller, scope, stage, q, branchId, sort, page, size, clock.instant()));
     }
 
     @GetMapping("/{id}")
@@ -62,6 +68,28 @@ public class LeadController {
         UserRef caller = currentUser.require(principal);
         stages.patch(caller, id, new LeadStageService.Patch(body.stage(), body.status(), body.lostReason(), body.value(),
                 body.product(), body.nextFollowUpAt(), body.notes(), body.version()), clock.instant());
+        return ResponseEntity.ok(queries.detail(caller, id, clock.instant()));
+    }
+
+    /** The details of a product lead. All three fields are written: an empty one clears it. */
+    public record OrderBody(Integer quantity, String size, String deliveryAddress) {
+    }
+
+    @PutMapping("/{id}/order")
+    public ResponseEntity<Object> order(@PathVariable UUID id, @RequestBody OrderBody body, Principal principal) {
+        UserRef caller = currentUser.require(principal);
+        stages.setOrder(caller, id, body.quantity(), body.size(), body.deliveryAddress(), clock.instant());
+        return ResponseEntity.ok(queries.detail(caller, id, clock.instant()));
+    }
+
+    /** Moves the lead to another branch: {branchId}. Re-routes it there when its owner doesn't work at that branch. */
+    public record BranchBody(UUID branchId) {
+    }
+
+    @PutMapping("/{id}/branch")
+    public ResponseEntity<Object> moveBranch(@PathVariable UUID id, @RequestBody BranchBody body, Principal principal) {
+        UserRef caller = currentUser.require(principal);
+        moves.moveToBranch(caller, id, body == null ? null : body.branchId(), clock.instant());
         return ResponseEntity.ok(queries.detail(caller, id, clock.instant()));
     }
 }

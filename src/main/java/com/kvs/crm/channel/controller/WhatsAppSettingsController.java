@@ -17,6 +17,7 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
@@ -26,6 +27,7 @@ import org.springframework.web.bind.annotation.RestController;
 import java.security.Principal;
 import java.time.Instant;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 /** The admin Settings page's WhatsApp endpoints. ADMIN only; the check is in the services. */
@@ -42,10 +44,10 @@ public class WhatsAppSettingsController {
     }
 
     /** The body of a number save. toString hides the token and the PIN. */
-    public record NumberSaveBody(String phoneNumberId, String wabaId, String accessToken, String pin) {
+    public record NumberSaveBody(String phoneNumberId, String wabaId, String accessToken, String pin, String label) {
         @Override
         public String toString() {
-            return "NumberSaveBody[phoneNumberId=" + phoneNumberId + ", wabaId=" + wabaId + ", accessToken=***, pin=***]";
+            return "NumberSaveBody[phoneNumberId=" + phoneNumberId + ", wabaId=" + wabaId + ", accessToken=***, pin=***, label=" + label + "]";
         }
     }
 
@@ -96,7 +98,8 @@ public class WhatsAppSettingsController {
     public NumberView saveNumber(@RequestBody NumberSaveBody body, Principal principal) {
         UserRef caller = currentUser.require(principal);
         limiter.check(caller.id());
-        return numbers.save(caller, new NumberRequest(body.phoneNumberId(), body.wabaId(), body.accessToken(), body.pin()));
+        return numbers.save(caller, new NumberRequest(body.phoneNumberId(), body.wabaId(), body.accessToken(), body.pin(),
+                body.label()));
     }
 
     @PostMapping("/test")
@@ -104,6 +107,52 @@ public class WhatsAppSettingsController {
         UserRef caller = currentUser.require(principal);
         limiter.check(caller.id());
         return numbers.test(caller);
+    }
+
+    /** Every WhatsApp number of the tenant. */
+    @GetMapping("/numbers")
+    public List<NumberView> listNumbers(Principal principal) {
+        return numbers.list(currentUser.require(principal));
+    }
+
+    /** Adds a number to the tenant. */
+    @PostMapping("/numbers")
+    public NumberView addNumber(@RequestBody NumberSaveBody body, Principal principal) {
+        UserRef caller = currentUser.require(principal);
+        limiter.check(caller.id());
+        return numbers.save(caller, new NumberRequest(body.phoneNumberId(), body.wabaId(), body.accessToken(), body.pin(),
+                body.label()));
+    }
+
+    /** Updates a saved number. The path names it; the body carries the new token, WABA, PIN or label. */
+    @PutMapping("/numbers/{phoneNumberId}")
+    public NumberView updateNumber(@PathVariable String phoneNumberId, @RequestBody NumberSaveBody body, Principal principal) {
+        UserRef caller = currentUser.require(principal);
+        limiter.check(caller.id());
+        return numbers.save(caller, new NumberRequest(phoneNumberId, body.wabaId(), body.accessToken(), body.pin(),
+                body.label()));
+    }
+
+    @PostMapping("/numbers/{phoneNumberId}/test")
+    public NumberView testOneNumber(@PathVariable String phoneNumberId, Principal principal) {
+        UserRef caller = currentUser.require(principal);
+        limiter.check(caller.id());
+        return numbers.test(caller, phoneNumberId);
+    }
+
+    @PutMapping("/numbers/{phoneNumberId}/default")
+    public NumberView makeDefault(@PathVariable String phoneNumberId, Principal principal) {
+        UserRef caller = currentUser.require(principal);
+        limiter.check(caller.id());
+        return numbers.makeDefault(caller, phoneNumberId);
+    }
+
+    @DeleteMapping("/numbers/{phoneNumberId}")
+    public ResponseEntity<Void> removeNumber(@PathVariable String phoneNumberId, Principal principal) {
+        UserRef caller = currentUser.require(principal);
+        limiter.check(caller.id());
+        numbers.remove(caller, phoneNumberId);
+        return ResponseEntity.noContent().build();
     }
 
     /** The public address for the callback and the Exotel URLs. Saved here, so it can change during dev. */

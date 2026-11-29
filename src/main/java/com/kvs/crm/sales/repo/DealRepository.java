@@ -7,5 +7,7 @@ import java.util.Optional;
 import java.util.UUID;
 
 public interface DealRepository extends JpaRepository<Deal, UUID> {
-    Optional<Deal> findFirstByContactIdAndPipelineIdAndStatus(UUID contactId, UUID pipelineId, String status);
+    Optional<Deal> findFirstByContactIdAndBranchIdAndPipelineIdAndStatus(UUID contactId, UUID branchId, UUID pipelineId, String status);
+
+    Optional<Deal> findFirstByConversationIdAndStatus(UUID conversationId, String status);
 }

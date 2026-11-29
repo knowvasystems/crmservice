@@ -4,6 +4,7 @@ import com.kvs.crm.auth.service.LeadAccess;
 import com.kvs.crm.auth.service.UserDirectory.UserRef;
 import com.kvs.crm.routing.service.QueueDrain;
 import com.kvs.crm.web.ApiException;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -40,11 +41,13 @@ public class LeadStageService {
     private final JdbcTemplate jdbc;
     private final LeadAccess access;
     private final QueueDrain drain;
+    private final ApplicationEventPublisher events;
 
-    public LeadStageService(JdbcTemplate jdbc, LeadAccess access, QueueDrain drain) {
+    public LeadStageService(JdbcTemplate jdbc, LeadAccess access, QueueDrain drain, ApplicationEventPublisher events) {
         this.jdbc = jdbc;
         this.access = access;
         this.drain = drain;
+        this.events = events;
     }
 
     @Transactional
@@ -128,11 +131,44 @@ public class LeadStageService {
         if (reopened || "open".equals(status)) {
             return;
         }
+        if ("lost".equals(status)) {
+            // Listeners run after the commit: the booking package cancels the lead's appointments and tells the customer
+            events.publishEvent(new LeadLost(dealId));
+        }
         if (closing) {
             // Closing clears the first-reply clock and the queue entry, and frees the queue for the next lead
             jdbc.update("UPDATE lead_routing SET sla_due_at = NULL, queued_at = NULL WHERE deal_id = ?", dealId);
             drain.drain(now);
         }
+    }
+
+    /**
+     * The details of a product lead: how many, the size, and where to deliver. All three are written, so null clears one.
+     * Only an open lead can change them.
+     */
+    @Transactional
+    public void setOrder(UserRef caller, UUID dealId, Integer quantity, String size, String deliveryAddress, Instant now) {
+        access.requireView(caller, dealId);
+        if (quantity != null && (quantity < 1 || quantity > 9999)) {
+            throw ApiException.badRequest("quantity_range", "The quantity is 1 to 9999.");
+        }
+        String sizeText = blankToNull(size);
+        if (sizeText != null && sizeText.length() > 40) {
+            throw ApiException.badRequest("size_too_long", "The size is up to 40 characters.");
+        }
+        String address = blankToNull(deliveryAddress);
+        if (address != null && address.length() > 300) {
+            throw ApiException.badRequest("address_too_long", "The delivery address is up to 300 characters.");
+        }
+        int updated = jdbc.update("UPDATE deals SET quantity = ?, size = ?, delivery_address = ?, version = version + 1, updated_at = ? "
+                + "WHERE id = ? AND status = 'open'", quantity, sizeText, address, Timestamp.from(now), dealId);
+        if (updated == 0) {
+            throw ApiException.conflict("lead_closed", "Only an open lead can change its order.");
+        }
+    }
+
+    private static String blankToNull(String value) {
+        return value == null || value.isBlank() ? null : value.trim();
     }
 
     private void requireOpen(String status) {

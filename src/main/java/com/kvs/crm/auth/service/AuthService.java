@@ -45,7 +45,8 @@ public class AuthService {
         this.clock = clock;
     }
 
-    private record Account(UUID id, String name, String email, String role, String tenantId, String passwordHash, boolean active) {
+    private record Account(UUID id, String name, String email, String role, String tenantId, String passwordHash, boolean active,
+                           boolean hasPhoto) {
     }
 
     public Session login(String email, String password) {
@@ -102,19 +103,20 @@ public class AuthService {
                 "name", account.name(),
                 "email", account.email(),
                 "role", account.role(),
-                "tenantId", account.tenantId());
+                "tenantId", account.tenantId(),
+                "photo", account.hasPhoto());
     }
 
     private Account accountByEmail(String lowerEmail) {
         List<Account> rows = jdbc.query(
-                "SELECT id, name, email, role, tenant_id, password_hash, active FROM common.users WHERE lower(email) = ?",
+                "SELECT id, name, email, role, tenant_id, password_hash, active, photo_key IS NOT NULL AS has_photo FROM common.users WHERE lower(email) = ?",
                 (rs, i) -> readAccount(rs), lowerEmail);
         return rows.isEmpty() ? null : rows.get(0);
     }
 
     private Account accountById(UUID id) {
         List<Account> rows = jdbc.query(
-                "SELECT id, name, email, role, tenant_id, password_hash, active FROM common.users WHERE id = ?",
+                "SELECT id, name, email, role, tenant_id, password_hash, active, photo_key IS NOT NULL AS has_photo FROM common.users WHERE id = ?",
                 (rs, i) -> readAccount(rs), id);
         return rows.isEmpty() ? null : rows.get(0);
     }
@@ -127,6 +129,7 @@ public class AuthService {
                 rs.getString("role"),
                 rs.getString("tenant_id"),
                 rs.getString("password_hash"),
-                rs.getBoolean("active"));
+                rs.getBoolean("active"),
+                rs.getBoolean("has_photo"));
     }
 }

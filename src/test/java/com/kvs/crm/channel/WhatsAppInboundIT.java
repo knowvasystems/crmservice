@@ -55,6 +55,9 @@ class WhatsAppInboundIT {
         jdbc.execute("DELETE FROM " + SCHEMA + ".job");
         // Routing history and reps' load counters too, so each test starts with every rep idle
         com.kvs.crm.routing.RoutingFixtures.cleanLeads(jdbc);
+        // The numbers the payloads arrive on are the tenant's, on the main branch
+        com.kvs.crm.routing.RoutingFixtures.tenantNumber(jdbc, "1234567890", true);
+        com.kvs.crm.routing.RoutingFixtures.tenantNumber(jdbc, "1472233762638906", false);
     }
 
     private static String message(String id, String from, String name, String text) {
@@ -135,7 +138,7 @@ class WhatsAppInboundIT {
                 "SELECT s.code FROM " + SCHEMA + ".pipeline_stages s WHERE s.id = ?", String.class, lead.getStageId()))
                 .isEqualTo("NEW");
 
-        Conversation conversation = TenantContext.callAs(TENANT, () -> conversations.findByContactId(contact.getId())).orElseThrow();
+        Conversation conversation = TenantContext.callAs(TENANT, () -> conversations.findById(lead.getConversationId())).orElseThrow();
         assertThat(conversation.getUnreadCount()).isEqualTo(1);
         assertThat(conversation.getLastInboundAt()).isNotNull();
         assertThat(jdbc.queryForObject("SELECT processed_at IS NOT NULL FROM " + SCHEMA + ".webhook_event", Boolean.class)).isTrue();

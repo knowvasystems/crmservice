@@ -46,13 +46,12 @@ class OutboundMessageIT {
     @BeforeEach
     void setUp() {
         cleanLeads(jdbc);
-        jdbc.update("INSERT INTO common.channel_number (provider, external_id, tenant_id, label) "
-                + "VALUES ('WHATSAPP', '1472233762638906', ?, 'test') ON CONFLICT DO NOTHING", TENANT);
+        com.kvs.crm.routing.RoutingFixtures.tenantNumber(jdbc, "1472233762638906", true);
         UUID contact = contact(jdbc, "+919900000777", "hi");
         conversation = jdbc.queryForObject(
-                "INSERT INTO " + SCHEMA + ".conversations (tenant_id, contact_id, assigned_agent_id, last_inbound_at, last_message_at) "
-                        + "VALUES (?, ?, ?, ?, ?) RETURNING id",
-                UUID.class, TENANT, contact, RAVI, Timestamp.from(NOW.minus(Duration.ofHours(2))),
+                "INSERT INTO " + SCHEMA + ".conversations (tenant_id, contact_id, branch_id, assigned_agent_id, last_inbound_at, last_message_at) "
+                        + "VALUES (?, ?, ?, ?, ?, ?) RETURNING id",
+                UUID.class, TENANT, contact, com.kvs.crm.routing.RoutingFixtures.MAIN_BRANCH, RAVI, Timestamp.from(NOW.minus(Duration.ofHours(2))),
                 Timestamp.from(NOW.minus(Duration.ofHours(2))));
         deal = lead(jdbc, contact, null);
         jdbc.update("UPDATE " + SCHEMA + ".deals SET assigned_to = ?, conversation_id = ? WHERE id = ?", RAVI, conversation, deal);

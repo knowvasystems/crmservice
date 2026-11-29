@@ -1,0 +1,465 @@
+package com.kvs.crm.booking;
+
+import com.kvs.core.tenancy.TenantContext;
+import com.kvs.crm.TestClockConfig;
+import com.kvs.crm.auth.service.UserDirectory.UserRef;
+import com.kvs.crm.booking.service.AppointmentService;
+import com.kvs.crm.booking.service.AppointmentService.BookRequest;
+import com.kvs.crm.booking.service.AppointmentService.RescheduleRequest;
+import com.kvs.crm.booking.service.AppointmentService.StatusRequest;
+import com.kvs.crm.booking.service.DoctorService;
+import com.kvs.crm.booking.service.DoctorService.Input;
+import com.kvs.crm.booking.service.ReminderService;
+import com.kvs.crm.booking.service.SlotService;
+import com.kvs.crm.channel.service.WhatsAppClient;
+import com.kvs.crm.sales.service.LeadStageService;
+import com.kvs.crm.sales.service.LeadStageService.Patch;
+import com.kvs.crm.web.ApiException;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.mock.mockito.MockBean;
+import org.springframework.context.annotation.Import;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.context.ActiveProfiles;
+
+import java.math.BigDecimal;
+import java.sql.Timestamp;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.function.Supplier;
+
+import static com.kvs.crm.routing.RoutingFixtures.*;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+/**
+ * Doctor appointments on the real wacrm_test database: the double-booking guard, reschedules, holds, time off, the
+ * lead lifecycle, lost leads, and reminders. The clock is Monday 7 Dec 2026, 11:00 IST.
+ */
+@SpringBootTest
+@ActiveProfiles("test")
+@Import(TestClockConfig.class)
+class BookingIT {
+
+    static final Instant NOW = TestClockConfig.MONDAY_11_IST;
+    static final UserRef MANAGER_USER = new UserRef(MANAGER, "MANAGER");
+    static final UserRef REP_USER = new UserRef(RAVI, "REP");
+    static final String DOCTOR_PREFIX = "TEST-";
+
+    @Autowired AppointmentService appointments;
+    @Autowired DoctorService doctors;
+    @Autowired SlotService slots;
+    @Autowired LeadStageService leadStages;
+    @Autowired ReminderService reminders;
+    @Autowired JdbcTemplate jdbc;
+
+    /** The WhatsApp client is replaced, so no message reaches Meta. Tests choose whether a send succeeds. */
+    @MockBean WhatsAppClient whatsapp;
+
+    private UUID doctor;
+
+    @BeforeEach
+    void setUp() {
+        cleanAll();
+        doctor = UUID.randomUUID();
+        jdbc.update("INSERT INTO " + SCHEMA + ".doctor (id, tenant_id, name, speciality, languages, slot_minutes, fee, active) "
+                + "VALUES (?, ?, ?, 'General physician', '{en}', 15, 500.00, true)", doctor, TENANT, DOCTOR_PREFIX + doctor);
+        for (int dow = 1; dow <= 6; dow++) {
+            jdbc.update("INSERT INTO " + SCHEMA + ".doctor_schedule (tenant_id, doctor_id, day_of_week, start_time, end_time) "
+                    + "VALUES (?, ?, ?, time '10:00', time '19:00')", TENANT, doctor, dow);
+        }
+    }
+
+    @AfterEach
+    void tearDown() {
+        cleanAll();
+    }
+
+    private void cleanAll() {
+        cleanLeads(jdbc);
+        jdbc.update("DELETE FROM " + SCHEMA + ".doctor_time_off WHERE doctor_id IN (SELECT id FROM " + SCHEMA
+                + ".doctor WHERE name LIKE '" + DOCTOR_PREFIX + "%')");
+        jdbc.update("DELETE FROM " + SCHEMA + ".doctor_schedule WHERE doctor_id IN (SELECT id FROM " + SCHEMA
+                + ".doctor WHERE name LIKE '" + DOCTOR_PREFIX + "%')");
+        jdbc.update("DELETE FROM " + SCHEMA + ".doctor WHERE name LIKE '" + DOCTOR_PREFIX + "%'");
+    }
+
+    // ---- helpers ----
+
+    /** A time on a day in December 2026, in IST */
+    static Instant at(int day, int hour, int minute) {
+        return LocalDate.of(2026, 12, day).atTime(hour, minute).atZone(com.kvs.crm.routing.service.BusinessHours.ZONE).toInstant();
+    }
+
+    private static <T> T as(Supplier<T> action) {
+        return TenantContext.callAs(TENANT, () -> action.get());
+    }
+
+    private static void asRun(Runnable action) {
+        TenantContext.callAs(TENANT, () -> {
+            action.run();
+            return null;
+        });
+    }
+
+    /** The error code of a refused call, or null when it succeeded */
+    private static String codeOf(Runnable action) {
+        try {
+            asRun(action);
+            return null;
+        } catch (ApiException e) {
+            return e.code();
+        }
+    }
+
+    private UUID book(UserRef caller, UUID lead, Instant start) {
+        return as(() -> appointments.book(caller, new BookRequest(lead, doctor, start, null, false)));
+    }
+
+    private String status(UUID appointment) {
+        return jdbc.queryForObject("SELECT status FROM " + SCHEMA + ".appointment WHERE id = ?", String.class, appointment);
+    }
+
+    private String stageOf(UUID lead) {
+        return jdbc.queryForObject("SELECT s.code FROM " + SCHEMA + ".deals d JOIN " + SCHEMA + ".pipeline_stages s "
+                + "ON s.id = d.stage_id WHERE d.id = ?", String.class, lead);
+    }
+
+    private List<String> eventTypes(UUID appointment) {
+        return jdbc.queryForList("SELECT type FROM " + SCHEMA + ".appointment_event WHERE appointment_id = ? ORDER BY created_at",
+                String.class, appointment);
+    }
+
+    // ---- the double-booking guard ----
+
+    @Test
+    void twentyParallelBookingsOfOneSlotLeaveExactlyOne() throws Exception {
+        List<UUID> leads = new ArrayList<>();
+        for (int i = 0; i < 20; i++) {
+            leads.add(newLead(jdbc, null, null));
+        }
+        ExecutorService pool = Executors.newFixedThreadPool(20);
+        List<Future<String>> results = new ArrayList<>();
+        Instant slot = at(7, 14, 0);
+        for (UUID lead : leads) {
+            results.add(pool.submit(() -> {
+                try {
+                    book(MANAGER_USER, lead, slot);
+                    return "BOOKED";
+                } catch (ApiException e) {
+                    return e.code();
+                }
+            }));
+        }
+        List<String> outcomes = new ArrayList<>();
+        for (Future<String> f : results) {
+            outcomes.add(f.get());
+        }
+        pool.shutdown();
+
+        assertThat(outcomes).filteredOn("BOOKED"::equals).hasSize(1);
+        assertThat(outcomes).filteredOn("SLOT_TAKEN"::equals).hasSize(19);
+        Integer live = jdbc.queryForObject("SELECT count(*) FROM " + SCHEMA + ".appointment WHERE doctor_id = ? "
+                + "AND status IN ('BOOKED','CONFIRMED')", Integer.class, doctor);
+        assertThat(live).isEqualTo(1);
+    }
+
+    @Test
+    void aCancelledSlotCanBeBookedAgain() {
+        UUID first = book(MANAGER_USER, newLead(jdbc, null, null), at(7, 14, 0));
+        asRun(() -> appointments.changeStatus(MANAGER_USER, first, new StatusRequest("CANCELLED", "patient asked", null)));
+
+        UUID lead = newLead(jdbc, null, null);
+        assertThat(book(MANAGER_USER, lead, at(7, 14, 0))).isNotEqualTo(first);
+    }
+
+    @Test
+    void aLiveSlotOfAnotherLengthStillBlocksTheSameStart() {
+        book(MANAGER_USER, newLead(jdbc, null, null), at(7, 14, 0));
+        jdbc.update("UPDATE " + SCHEMA + ".doctor SET slot_minutes = 30 WHERE id = ?", doctor);
+
+        assertThat(codeOf(() -> book(MANAGER_USER, newLead(jdbc, null, null), at(7, 14, 0)))).isEqualTo("SLOT_TAKEN");
+        assertThat(codeOf(() -> book(MANAGER_USER, newLead(jdbc, null, null), at(7, 14, 30)))).isNull();
+    }
+
+    @Test
+    void aFailedRescheduleKeepsTheOldBooking() {
+        UUID lead = newLead(jdbc, null, null);
+        UUID first = book(MANAGER_USER, lead, at(7, 14, 0));
+        book(MANAGER_USER, newLead(jdbc, null, null), at(7, 15, 0));
+
+        assertThat(codeOf(() -> appointments.reschedule(MANAGER_USER, first, new RescheduleRequest(at(7, 15, 0), false))))
+                .isEqualTo("SLOT_TAKEN");
+        assertThat(status(first)).isEqualTo("BOOKED");
+        assertThat(jdbc.queryForObject("SELECT start_at FROM " + SCHEMA + ".appointment WHERE id = ?", java.sql.Timestamp.class, first)
+                .toInstant()).isEqualTo(at(7, 14, 0));
+    }
+
+    @Test
+    void aRescheduleReleasesTheOldSlotAndLinksTheNewOne() {
+        UUID lead = newLead(jdbc, null, null);
+        UUID first = book(MANAGER_USER, lead, at(7, 14, 0));
+        UUID moved = as(() -> appointments.reschedule(MANAGER_USER, first, new RescheduleRequest(at(7, 16, 0), false)));
+
+        assertThat(status(first)).isEqualTo("CANCELLED");
+        assertThat(jdbc.queryForObject("SELECT cancel_reason FROM " + SCHEMA + ".appointment WHERE id = ?", String.class, first))
+                .isEqualTo("RESCHEDULED");
+        assertThat(jdbc.queryForObject("SELECT rescheduled_from FROM " + SCHEMA + ".appointment WHERE id = ?", UUID.class, moved))
+                .isEqualTo(first);
+        assertThat(status(moved)).isEqualTo("BOOKED");
+    }
+
+    // ---- holds, time off and slot rules ----
+
+    @Test
+    void aLiveHoldBlocksABookingAndAnExpiredHoldFrees() {
+        // The bot's hold: a HELD row for 5 minutes, on a lead of its own
+        UUID holdLead = newLead(jdbc, null, null);
+        jdbc.update("INSERT INTO " + SCHEMA + ".appointment (tenant_id, deal_id, contact_id, doctor_id, start_at, end_at, status, "
+                        + "source, hold_expires_at) SELECT ?, ?, contact_id, ?, ?, ?, 'HELD', 'BOT', ? FROM " + SCHEMA + ".deals WHERE id = ?",
+                TENANT, holdLead, doctor, ts(at(7, 16, 0)), ts(at(7, 16, 15)), ts(NOW.plus(Duration.ofMinutes(5))), holdLead);
+
+        assertThat(as(() -> slots.free(doctor, LocalDate.of(2026, 12, 7), LocalDate.of(2026, 12, 7)).slots()).stream()
+                .anyMatch(s -> s.startAt().equals(at(7, 16, 0)))).isFalse();
+        assertThat(codeOf(() -> book(MANAGER_USER, newLead(jdbc, null, null), at(7, 16, 0)))).isEqualTo("SLOT_TAKEN");
+
+        jdbc.update("UPDATE " + SCHEMA + ".appointment SET hold_expires_at = ? WHERE deal_id = ?", ts(NOW.minus(Duration.ofMinutes(1))), holdLead);
+        assertThat(codeOf(() -> book(MANAGER_USER, newLead(jdbc, null, null), at(7, 16, 0)))).isNull();
+    }
+
+    private static java.sql.Timestamp ts(Instant i) {
+        return java.sql.Timestamp.from(i);
+    }
+
+    @Test
+    void timeOffHidesSlotsAndListsTheAppointmentsItCovers() {
+        UUID covered = book(MANAGER_USER, newLead(jdbc, null, null), at(7, 16, 0));
+        Map<String, Object> off = as(() -> doctors.addTimeOff(MANAGER_USER, doctor, at(7, 15, 0), at(7, 17, 0), "conference"));
+
+        assertThat((List<?>) off.get("affectedAppointments")).hasSize(1);
+        assertThat(covered).isNotNull();
+        assertThat(codeOf(() -> book(MANAGER_USER, newLead(jdbc, null, null), at(7, 15, 30)))).isEqualTo("SLOT_TAKEN");
+        assertThat(as(() -> slots.free(doctor, LocalDate.of(2026, 12, 7), LocalDate.of(2026, 12, 7)).slots()).stream()
+                .anyMatch(s -> s.startAt().equals(at(7, 15, 0)))).isFalse();
+    }
+
+    @Test
+    void slotsOutsideTheRulesAreRefusedAsNotASlot() {
+        assertThat(codeOf(() -> book(MANAGER_USER, newLead(jdbc, null, null), at(7, 11, 30)))).as("inside minimum notice")
+                .isEqualTo("not_a_slot");
+        assertThat(codeOf(() -> book(MANAGER_USER, newLead(jdbc, null, null), at(7, 20, 0)))).as("after hours").isEqualTo("not_a_slot");
+        assertThat(codeOf(() -> book(MANAGER_USER, newLead(jdbc, null, null), at(6, 14, 0)))).as("Sunday 6 Dec, in the past").isEqualTo("not_a_slot");
+        assertThat(codeOf(() -> book(MANAGER_USER, newLead(jdbc, null, null), at(22, 14, 0)))).as("beyond the horizon")
+                .isEqualTo("not_a_slot");
+        assertThat(codeOf(() -> book(MANAGER_USER, newLead(jdbc, null, null), at(13, 14, 0)))).as("Sunday").isEqualTo("not_a_slot");
+        assertThat(codeOf(() -> book(MANAGER_USER, newLead(jdbc, null, null), at(7, 14, 7)))).as("not aligned").isEqualTo("not_a_slot");
+    }
+
+    // ---- who may book ----
+
+    @Test
+    void aRepBooksOnlyTheirOwnLeads() {
+        UUID mine = newLead(jdbc, null, null);
+        owns(jdbc, mine, RAVI);
+        UUID theirs = newLead(jdbc, null, null);
+        owns(jdbc, theirs, MEENA);
+
+        assertThat(codeOf(() -> book(REP_USER, theirs, at(7, 14, 0)))).isEqualTo("not_found");
+        assertThat(codeOf(() -> book(REP_USER, mine, at(7, 14, 0)))).isNull();
+    }
+
+    @Test
+    void onlyAManagerCreatesDoctors() {
+        assertThat(codeOf(() -> doctors.create(REP_USER, new Input("TEST-New", "Dermatologist", List.of("en"),
+                15, BigDecimal.TEN, true))))
+                .isEqualTo("managers_only");
+    }
+
+    @Test
+    void theDoctorListGivesLanguagesAsAPlainListAndHidesPausedDoctorsFromReps() {
+        jdbc.update("UPDATE " + SCHEMA + ".doctor SET languages = '{en,hi}' WHERE id = ?", doctor);
+        Map<String, Object> mine = as(() -> doctors.list(REP_USER, null, null, false)).stream()
+                .filter(d -> doctor.equals(d.get("id"))).findFirst().orElseThrow();
+        assertThat(mine.get("languages")).isEqualTo(List.of("en", "hi"));
+
+        jdbc.update("UPDATE " + SCHEMA + ".doctor SET active = false WHERE id = ?", doctor);
+        assertThat(as(() -> doctors.list(REP_USER, null, null, false))).noneMatch(d -> doctor.equals(d.get("id")));
+        assertThat(as(() -> doctors.list(MANAGER_USER, null, null, true))).anyMatch(d -> doctor.equals(d.get("id")));
+        assertThat(codeOf(() -> doctors.list(REP_USER, null, null, true))).isEqualTo("managers_only");
+    }
+
+    // ---- lead lifecycle ----
+
+    @Test
+    void bookingQualifiesTheLeadAndSetsItsFollowUpToTheSlot() {
+        UUID lead = newLead(jdbc, null, null);
+        book(MANAGER_USER, lead, at(7, 14, 0));
+
+        assertThat(stageOf(lead)).isEqualTo("QUALIFIED");
+        assertThat(jdbc.queryForObject("SELECT next_follow_up_at FROM " + SCHEMA + ".deals WHERE id = ?", java.sql.Timestamp.class, lead)
+                .toInstant()).isEqualTo(at(7, 14, 0));
+    }
+
+    @Test
+    void attendedWinsTheLeadAtTheDoctorsFee() {
+        UUID lead = newLead(jdbc, null, null);
+        UUID appt = book(MANAGER_USER, lead, at(7, 14, 0));
+        asRun(() -> appointments.changeStatus(MANAGER_USER, appt, new StatusRequest("COMPLETED", null, null)));
+
+        assertThat(jdbc.queryForObject("SELECT status FROM " + SCHEMA + ".deals WHERE id = ?", String.class, lead)).isEqualTo("won");
+        assertThat(jdbc.queryForObject("SELECT value FROM " + SCHEMA + ".deals WHERE id = ?", BigDecimal.class, lead))
+                .isEqualByComparingTo("500.00");
+    }
+
+    @Test
+    void noShowAndCancelSendTheLeadToFollowUpWithATask() {
+        UUID noShowLead = newLead(jdbc, null, null);
+        UUID noShow = book(MANAGER_USER, noShowLead, at(7, 14, 0));
+        asRun(() -> appointments.changeStatus(MANAGER_USER, noShow, new StatusRequest("NO_SHOW", null, null)));
+        assertThat(stageOf(noShowLead)).isEqualTo("FOLLOW_UP");
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM " + SCHEMA + ".task WHERE deal_id = ? AND type = 'FOLLOW_UP'",
+                Integer.class, noShowLead)).isEqualTo(1);
+
+        UUID cancelLead = newLead(jdbc, null, null);
+        UUID cancelled = book(MANAGER_USER, cancelLead, at(7, 15, 0));
+        asRun(() -> appointments.changeStatus(MANAGER_USER, cancelled, new StatusRequest("CANCELLED", "rescheduling", null)));
+        assertThat(stageOf(cancelLead)).isEqualTo("FOLLOW_UP");
+    }
+
+    @Test
+    void anOutcomeOnAFinishedAppointmentIsRefused() {
+        UUID appt = book(MANAGER_USER, newLead(jdbc, null, null), at(7, 14, 0));
+        asRun(() -> appointments.changeStatus(MANAGER_USER, appt, new StatusRequest("COMPLETED", null, null)));
+
+        assertThat(codeOf(() -> appointments.changeStatus(MANAGER_USER, appt, new StatusRequest("NO_SHOW", null, null))))
+                .isEqualTo("bad_transition");
+    }
+
+    @Test
+    void markingALeadLostCancelsItsAppointment() {
+        UUID lead = newLead(jdbc, null, null);
+        UUID appt = book(MANAGER_USER, lead, at(7, 14, 0));
+
+        asRun(() -> leadStages.patch(MANAGER_USER, lead, new Patch(null, "lost", "PRICE", null, null, null, null, null), NOW));
+
+        assertThat(status(appt)).isEqualTo("CANCELLED");
+        assertThat(jdbc.queryForObject("SELECT cancel_reason FROM " + SCHEMA + ".appointment WHERE id = ?", String.class, appt))
+                .isEqualTo("Lead closed");
+    }
+
+    // ---- reminders and the outcome prompt ----
+
+    @Test
+    void aReminderIsSentOnceEvenWhenTheTickRunsAgain() {
+        UUID appt = book(MANAGER_USER, newLead(jdbc, null, null), at(8, 11, 0));
+        // 24 hours before 8 Dec 11:00 is 7 Dec 11:00, which is NOW
+
+        asRun(() -> reminders.tick(NOW));
+        asRun(() -> reminders.tick(NOW));
+
+        assertThat(eventTypes(appt).stream().filter("REMINDER_SENT"::equals).count()).isEqualTo(1);
+    }
+
+    @Test
+    void aFailedReminderIsRecordedAndRaisesAnAlertOnce() {
+        when(whatsapp.sendTemplate(any(), any(), any(), any(), any())).thenThrow(new RuntimeException("Meta is down"));
+        UUID lead = newLead(jdbc, null, null);
+        UUID appt = book(MANAGER_USER, lead, at(7, 13, 0));
+
+        asRun(() -> reminders.tick(NOW));
+        asRun(() -> reminders.tick(NOW));
+
+        assertThat(eventTypes(appt)).contains("REMINDER_FAILED");
+        Integer alerts = jdbc.queryForObject("SELECT count(*) FROM " + SCHEMA + ".alert WHERE deal_id = ? "
+                + "AND type = 'INTEGRATION_ERROR'", Integer.class, lead);
+        assertThat(alerts).isEqualTo(1);
+    }
+
+    @Test
+    void twoHoursAfterTheSlotTheOutcomeIsAskedForOnce() {
+        UUID appt = book(MANAGER_USER, newLead(jdbc, null, null), at(7, 14, 0));
+        Instant later = at(7, 16, 30);
+
+        asRun(() -> reminders.tick(later));
+        asRun(() -> reminders.tick(later));
+
+        assertThat(eventTypes(appt).stream().filter("NEEDS_OUTCOME"::equals).count()).isEqualTo(1);
+    }
+
+    @Test
+    void aDayViewMasksPhonesForARepButNotForAManager() {
+        UUID mine = newLead(jdbc, null, null);
+        owns(jdbc, mine, RAVI);
+        book(REP_USER, mine, at(7, 14, 0));
+        book(MANAGER_USER, newLead(jdbc, null, null), at(7, 15, 0));
+
+        List<Map<String, Object>> rep = as(() -> appointments.dayView(REP_USER, LocalDate.of(2026, 12, 7), null, null));
+        assertThat(rep).hasSize(1);
+        assertThat((String) rep.get(0).get("phone")).startsWith("****");
+
+        List<Map<String, Object>> manager = as(() -> appointments.dayView(MANAGER_USER, LocalDate.of(2026, 12, 7), null, "all"));
+        assertThat(manager).hasSize(2);
+        assertThat((String) manager.get(0).get("phone")).doesNotStartWith("****");
+    }
+
+    // ---- the confirmation in the lead's thread ----
+
+    /** A conversation for the lead's contact, whose last message from the customer was at the given time */
+    private void conversationFor(UUID contact, Instant lastInbound) {
+        jdbc.update("INSERT INTO " + SCHEMA + ".conversations (tenant_id, contact_id, branch_id, last_inbound_at, last_message_at) "
+                + "VALUES (?, ?, ?, ?, ?)", TENANT, contact, MAIN_BRANCH, Timestamp.from(lastInbound), Timestamp.from(lastInbound));
+    }
+
+    @Test
+    void aConfirmationInsideTheWindowIsSentAsTextAndStoredInTheThread() {
+        tenantNumber(jdbc, "1000000000000001", true);
+        when(whatsapp.sendText(any(), any(), any())).thenReturn("wamid.CONFIRM1");
+        UUID contact = contact(jdbc, nextPhone(), null);
+        UUID lead = lead(jdbc, contact, null);
+        conversationFor(contact, NOW.minus(Duration.ofHours(1)));
+
+        UUID appt = as(() -> appointments.book(MANAGER_USER, new BookRequest(lead, doctor, at(8, 11, 0), null, true)));
+
+        verify(whatsapp).sendText(any(), any(), argThat((String text) -> text.contains("booked for")));
+        verify(whatsapp, never()).sendTemplate(any(), any(), any(), any(), any());
+        assertThat(eventTypes(appt)).doesNotContain("NOTIFY_FAILED");
+        String stored = jdbc.queryForObject("SELECT content_text FROM " + SCHEMA + ".messages "
+                + "WHERE sender_type = 'bot' AND message_id = 'wamid.CONFIRM1'", String.class);
+        assertThat(stored).contains("booked for");
+    }
+
+    @Test
+    void aConfirmationOutsideTheWindowIsSentAsTheTemplateAndStoredInTheThread() {
+        tenantNumber(jdbc, "1000000000000001", true);
+        when(whatsapp.sendTemplate(any(), any(), any(), any(), any())).thenReturn("wamid.TEMPLATE1");
+        UUID contact = contact(jdbc, nextPhone(), null);
+        UUID lead = lead(jdbc, contact, null);
+        conversationFor(contact, NOW.minus(Duration.ofHours(30)));
+
+        UUID appt = as(() -> appointments.book(MANAGER_USER, new BookRequest(lead, doctor, at(8, 11, 0), null, true)));
+
+        verify(whatsapp).sendTemplate(any(), any(), eq("appointment_confirmation"), any(), any());
+        verify(whatsapp, never()).sendText(any(), any(), any());
+        assertThat(eventTypes(appt)).doesNotContain("NOTIFY_FAILED");
+        String type = jdbc.queryForObject("SELECT content_type FROM " + SCHEMA + ".messages "
+                + "WHERE sender_type = 'bot' AND message_id = 'wamid.TEMPLATE1'", String.class);
+        assertThat(type).isEqualTo("template");
+    }
+}

@@ -28,6 +28,10 @@ public class Message extends TenantOwnedEntity {
     @Column(name = "sender_type", nullable = false)
     private String senderType;
 
+    /** The business number this message went through (sent from), or arrived on */
+    @Column(name = "phone_number_id")
+    private String phoneNumberId;
+
     @Column(name = "sender_id")
     private UUID senderId;
 

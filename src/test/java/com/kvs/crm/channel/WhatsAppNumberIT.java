@@ -40,6 +40,7 @@ import java.util.UUID;
 import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.catchThrowableOfType;
 
 /**
@@ -147,6 +148,22 @@ class WhatsAppNumberIT {
     }
 
     @Test
+    void editingASavedNumberWithoutATokenKeepsTheSavedOne() {
+        inTenant(() -> numbers.save(admin, request(PNID, null)));
+
+        NumberView view = inTenant(() -> numbers.save(admin, new NumberRequest(PNID, WABA, null, null, "Front desk")));
+
+        assertThat(view.label()).isEqualTo("Front desk");
+        assertThat(inTenant(() -> settings.accessToken(PNID))).isEqualTo(TOKEN);
+        assertThat(jdbc.queryForObject("SELECT array_to_string(fields, ',') FROM acmedata.settings_audit WHERE area = 'whatsapp.number' ORDER BY id DESC LIMIT 1", String.class))
+                .isEqualTo("phone_number_id,waba_id,label");
+
+        // A new number still needs a token
+        assertThatThrownBy(() -> inTenant(() -> numbers.save(admin, new NumberRequest("1999999999999999", WABA, null, null, null))))
+                .isInstanceOf(ApiException.class).extracting("code").isEqualTo("access_token_required");
+    }
+
+    @Test
     void aRejectedTokenSavesNothingAndNamesTheStep() {
         FakeMeta.reply("GET", "/v25.0/" + PNID, 400, EXPIRED);
 
@@ -247,7 +264,7 @@ class WhatsAppNumberIT {
     }
 
     @Test
-    void savingAnotherNumberReplacesTheFirst() {
+    void savingAnotherNumberAddsItAndTheFirstStaysTheDefault() {
         inTenant(() -> numbers.save(admin, request(PNID, PIN)));
         FakeMeta.reply("GET", "/v25.0/" + WABA + "/phone_numbers", 200,
                 "{\"data\":[{\"id\":\"" + PNID + "\"},{\"id\":\"" + OTHER_PNID + "\"}]}");
@@ -257,9 +274,11 @@ class WhatsAppNumberIT {
         NumberView view = inTenant(() -> numbers.save(admin, request(OTHER_PNID, null)));
 
         assertThat(view.phoneNumberId()).isEqualTo(OTHER_PNID);
-        assertThat(count("SELECT count(*) FROM acmedata.whatsapp_config WHERE phone_number_id = ?", PNID)).isZero();
-        assertThat(count("SELECT count(*) FROM common.channel_number WHERE external_id = ?", PNID)).isZero();
+        assertThat(view.isDefault()).as("the first number stays the tenant's default").isFalse();
+        assertThat(count("SELECT count(*) FROM acmedata.whatsapp_config WHERE phone_number_id = ? AND is_default", PNID)).isOne();
+        assertThat(count("SELECT count(*) FROM common.channel_number WHERE external_id = ? AND tenant_id = ?", PNID, TENANT)).isOne();
         assertThat(count("SELECT count(*) FROM common.channel_number WHERE external_id = ? AND tenant_id = ?", OTHER_PNID, TENANT)).isOne();
+        assertThat(count("SELECT count(*) FROM acmedata.whatsapp_config WHERE is_default")).as("one default per tenant").isOne();
     }
 
     @Test

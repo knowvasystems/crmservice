@@ -38,6 +38,7 @@ class UserAdminIT {
 
     @BeforeEach
     void removeEarlierTestUsers() {
+        jdbc.update("DELETE FROM acmedata.user_branch WHERE user_id IN (SELECT id FROM common.users WHERE email LIKE 'new-%@acme.example.test')");
         jdbc.update("DELETE FROM acmedata.rep_profile WHERE user_id IN (SELECT id FROM common.users WHERE email LIKE 'new-%@acme.example.test')");
         jdbc.update("DELETE FROM common.users WHERE email LIKE 'new-%@acme.example.test'");
     }

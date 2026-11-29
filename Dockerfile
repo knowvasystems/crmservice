@@ -2,6 +2,8 @@
 FROM eclipse-temurin:21-jre
 
 RUN useradd --system --uid 10001 --no-create-home crm
+# Profile photos live here (the file_vault volume); a new named volume takes this folder's owner
+RUN mkdir -p /var/lib/crm/file-vault && chown crm /var/lib/crm/file-vault
 WORKDIR /app
 COPY build/libs/app.jar app.jar
 

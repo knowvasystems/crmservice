@@ -9,6 +9,11 @@ spring:
     username: ${DB_USERNAME:postgres}
     password: ${DB_PASSWORD}
     driver-class-name: org.postgresql.Driver
+  # Profile photos (UserPhotoController): the browser sends a cropped JPEG of about 100 KB; ms-core allows 5 MB
+  servlet:
+    multipart:
+      max-file-size: 6MB
+      max-request-size: 7MB
     hikari:
       maximum-pool-size: 5
       minimum-idle: 1
@@ -38,6 +43,11 @@ management:
         enabled: true
 
 kvs:
+  # Uploaded files (profile photos). Local folder by default; in Docker it is the file_vault volume.
+  storage:
+    type: local
+    local:
+      base-path: ${CRM_FILE_VAULT:./file-vault}
   # Read by ms-core's JwtTokenService. School ERP keeps its built-in default; CRM must set this.
   jwt:
     secret: ${JWT_SECRET}
@@ -63,3 +73,9 @@ crm:
     # Tokens are saved per number in Settings. The base URL changes only in tests (a fake Meta server).
     graph-version: ${WA_GRAPH_VERSION:v25.0}
     base-url: https://graph.facebook.com
+  booking:
+    # Doctor appointments (docs/plans/08-appointment-booking.md). Reminders stay off until Meta approves the templates.
+    reminders-enabled: ${BOOKING_REMINDERS_ENABLED:false}
+    min-notice-minutes: 60
+    horizon-days: 14
+    clinic-name: ${BOOKING_CLINIC_NAME:our clinic}

@@ -37,14 +37,17 @@ public class LeadService {
     }
 
     /** Returns the open lead, creating one at stage NEW if the contact has none. */
-    public Deal openOrCreate(Contact contact, UUID conversationId, String channel, String source) {
-        return open(contact, conversationId, channel, source).deal();
+    public Deal openOrCreate(Contact contact, UUID conversationId, UUID branchId, String channel, String entryNumber, String source) {
+        return open(contact, conversationId, branchId, channel, entryNumber, source).deal();
     }
 
-    /** As openOrCreate, and says whether the lead is new, so the caller knows when to route it */
-    public Opened open(Contact contact, UUID conversationId, String channel, String source) {
+    /**
+     * As openOrCreate, and says whether the lead is new, so the caller knows when to route it. One open lead per contact
+     * and branch: a customer who writes to another branch gets a second lead there.
+     */
+    public Opened open(Contact contact, UUID conversationId, UUID branchId, String channel, String entryNumber, String source) {
         Pipeline pipeline = leadsPipeline();
-        Optional<Deal> existing = deals.findFirstByContactIdAndPipelineIdAndStatus(contact.getId(), pipeline.getId(), "open");
+        Optional<Deal> existing = deals.findFirstByContactIdAndBranchIdAndPipelineIdAndStatus(contact.getId(), branchId, pipeline.getId(), "open");
         if (existing.isPresent()) {
             return new Opened(existing.get(), false);
         }
@@ -56,7 +59,9 @@ public class LeadService {
         deal.setContactId(contact.getId());
         deal.setConversationId(conversationId);
         deal.setTitle(contact.getName() != null && !contact.getName().isBlank() ? contact.getName() : contact.getPhone());
+        deal.setBranchId(branchId);
         deal.setChannel(channel);
+        deal.setEntryNumber(entryNumber);
         deal.setSource(source);
         // Flushed now: routing reads and updates this row with plain SQL in the same transaction
         return new Opened(deals.saveAndFlush(deal), true);
@@ -67,9 +72,12 @@ public class LeadService {
      * Returns the lead's ID so the caller can stop its SLA clock. Empty when the contact has no open lead.
      */
     @Transactional
-    public Optional<UUID> recordFirstResponse(UUID contactId, Instant now) {
+    public Optional<UUID> recordFirstResponse(UUID conversationId, Instant now) {
+        if (conversationId == null) {
+            return Optional.empty();
+        }
         Pipeline pipeline = leadsPipeline();
-        return deals.findFirstByContactIdAndPipelineIdAndStatus(contactId, pipeline.getId(), "open").map(deal -> {
+        return deals.findFirstByConversationIdAndStatus(conversationId, "open").map(deal -> {
             if (deal.getFirstResponseAt() == null) {
                 deal.setFirstResponseAt(now);
                 PipelineStage fresh = stages.findByPipelineIdAndCode(pipeline.getId(), FIRST_STAGE)

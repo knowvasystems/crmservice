@@ -3,6 +3,7 @@ package com.kvs.crm.automation.service;
 import com.kvs.core.tenancy.TenantContext;
 import com.kvs.crm.channel.service.ContactMessenger;
 import com.kvs.crm.routing.service.RoutingEngine;
+import com.kvs.crm.sales.service.LeadBranch;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
@@ -16,9 +17,11 @@ import java.util.Set;
 import java.util.UUID;
 
 /**
- * The qualifying bot for a new lead: asks for the language (buttons), then the product (list), then routes the lead.
+ * The qualifying bot for a new lead: asks for the language (buttons), then the product (list), then, when the tenant has
+ * 2 or more active branches, the branch (list), and routes the lead. Numbers belong to the tenant, so the branch answer
+ * moves the lead to that branch before it is routed (docs/plans/10-multiple-numbers.md, decision 5).
  * It routes early when the customer types free text or stays silent for two minutes. A send failure routes at once.
- * State lives in bot_session: ASK_LANGUAGE, ASK_PRODUCT, DONE.
+ * State lives in bot_session: ASK_LANGUAGE, ASK_PRODUCT, ASK_BRANCH, DONE.
  */
 @Slf4j
 @Service
@@ -26,6 +29,7 @@ public class BotService {
 
     public static final Duration ANSWER_WINDOW = Duration.ofMinutes(2);
     static final int MAX_PRODUCT_ROWS = 10;
+    static final int MAX_BRANCH_ROWS = 10;
 
     private record Session(UUID contactId, UUID dealId, UUID conversationId, String step) {
     }
@@ -33,11 +37,16 @@ public class BotService {
     private final JdbcTemplate jdbc;
     private final ContactMessenger messenger;
     private final RoutingEngine routing;
+    private final BotSettingsService settings;
+    private final LeadBranch leadBranch;
 
-    public BotService(JdbcTemplate jdbc, ContactMessenger messenger, RoutingEngine routing) {
+    public BotService(JdbcTemplate jdbc, ContactMessenger messenger, RoutingEngine routing, BotSettingsService settings,
+                      LeadBranch leadBranch) {
+        this.leadBranch = leadBranch;
         this.jdbc = jdbc;
         this.messenger = messenger;
         this.routing = routing;
+        this.settings = settings;
     }
 
     /**
@@ -45,13 +54,14 @@ public class BotService {
      * the lead at once.
      */
     public boolean start(UUID contactId, UUID dealId, UUID conversationId, Instant now) {
-        String body = "Hi! Which language would you like us to use?";
+        BotSettingsService.Texts texts = settings.current();
+        String body = texts.languageQuestion();
         String metaId;
         try {
             metaId = messenger.sendButtons(contactId, body, List.of(
-                    button("lang:en", "English"),
-                    button("lang:hi", "Hindi"),
-                    button("lang:other", "Other")));
+                    button("lang:en", texts.labelEnglish()),
+                    button("lang:hi", texts.labelHindi()),
+                    button("lang:other", texts.labelOther())));
         } catch (RuntimeException e) {
             log.warn("Bot could not send the language question, routing the lead now: {}", e.getMessage());
             return false;
@@ -77,12 +87,21 @@ public class BotService {
             String language = "other".equals(code) ? null : code;
             jdbc.update("UPDATE contacts SET language = ?, updated_at = ? WHERE id = ?",
                     language, Timestamp.from(now), contactId);
-            if (askProduct(session, now)) {
+            if (askProduct(session, now) || askBranch(session, now)) {
                 return;
             }
         } else if ("ASK_PRODUCT".equals(session.step()) && replyId != null && replyId.startsWith("prod:")) {
             jdbc.update("UPDATE deals SET product = ?, updated_at = ? WHERE id = ?",
                     replyId.substring("prod:".length()), Timestamp.from(now), session.dealId());
+            if (askBranch(session, now)) {
+                return;
+            }
+        } else if ("ASK_BRANCH".equals(session.step()) && replyId != null && replyId.startsWith("branch:")) {
+            try {
+                leadBranch.move(session.dealId(), UUID.fromString(replyId.substring("branch:".length())), now);
+            } catch (IllegalArgumentException e) {
+                log.warn("Bot got a branch reply it could not read: {}", replyId);
+            }
         }
         // Anything else (free text, an unexpected button, or a failed send) routes with what we have
         finish(session, now);
@@ -110,7 +129,7 @@ public class BotService {
         if (rows.isEmpty()) {
             return false;
         }
-        String body = "Which product are you interested in?";
+        String body = settings.current().productQuestion();
         String metaId;
         try {
             metaId = messenger.sendList(session.contactId(), body, "Choose", rows);
@@ -120,6 +139,29 @@ public class BotService {
         }
         messenger.recordBotMessage(session.conversationId(), "interactive", body, metaId, now);
         jdbc.update("UPDATE bot_session SET step = 'ASK_PRODUCT', updated_at = ? WHERE contact_id = ?",
+                Timestamp.from(now), session.contactId());
+        return true;
+    }
+
+    /** Asks "Which branch?" when the tenant has 2 or more active branches. False when it did not ask. */
+    private boolean askBranch(Session session, Instant now) {
+        List<Map<String, Object>> branches = leadBranch.activeBranches();
+        if (branches.size() < 2) {
+            return false;
+        }
+        List<Map<String, String>> rows = branches.stream().limit(MAX_BRANCH_ROWS)
+                .map(b -> button("branch:" + b.get("id"), truncate(String.valueOf(b.get("name")), 24)))
+                .toList();
+        String body = settings.current().branchQuestion();
+        String metaId;
+        try {
+            metaId = messenger.sendList(session.contactId(), body, "Choose", rows);
+        } catch (RuntimeException e) {
+            log.warn("Bot could not send the branch list, routing the lead now: {}", e.getMessage());
+            return false;
+        }
+        messenger.recordBotMessage(session.conversationId(), "interactive", body, metaId, now);
+        jdbc.update("UPDATE bot_session SET step = 'ASK_BRANCH', updated_at = ? WHERE contact_id = ?",
                 Timestamp.from(now), session.contactId());
         return true;
     }

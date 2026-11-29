@@ -44,6 +44,7 @@ class RepSettingsIT {
     void removeTestData() {
         jdbc.update("DELETE FROM acmedata.rep_shift WHERE user_id IN (SELECT id FROM common.users WHERE email = ?)", EMAIL);
         jdbc.update("DELETE FROM acmedata.rep_skill WHERE user_id IN (SELECT id FROM common.users WHERE email = ?)", EMAIL);
+        jdbc.update("DELETE FROM acmedata.user_branch WHERE user_id IN (SELECT id FROM common.users WHERE email = ?)", EMAIL);
         jdbc.update("DELETE FROM acmedata.rep_profile WHERE user_id IN (SELECT id FROM common.users WHERE email = ?)", EMAIL);
         jdbc.update("DELETE FROM common.users WHERE email = ?", EMAIL);
         jdbc.update("DELETE FROM acmedata.skill WHERE code = ?", SKILL_CODE);

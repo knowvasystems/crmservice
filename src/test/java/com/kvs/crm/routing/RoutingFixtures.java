@@ -13,6 +13,8 @@ public final class RoutingFixtures {
 
     public static final String TENANT = "b7e2c0a4-6f1d-4a3e-9c5b-0a0c0ac0ffee";
     public static final String SCHEMA = "acmedata";
+    /** The tenant's first branch, as the dev seed and the migrations create it */
+    public static final UUID MAIN_BRANCH = UUID.fromString("22222222-0000-4000-8000-000000000001");
     public static final UUID MANAGER = UUID.fromString("a1000000-0000-4000-8000-000000000001");
     public static final UUID RAVI = UUID.fromString("a1000000-0000-4000-8000-000000000011");
     public static final UUID MEENA = UUID.fromString("a1000000-0000-4000-8000-000000000012");
@@ -30,6 +32,8 @@ public final class RoutingFixtures {
         jdbc.execute("DELETE FROM " + SCHEMA + ".call_log");
         jdbc.execute("DELETE FROM " + SCHEMA + ".task");
         jdbc.execute("DELETE FROM " + SCHEMA + ".bot_session");
+        jdbc.execute("DELETE FROM " + SCHEMA + ".appointment_event");
+        jdbc.execute("DELETE FROM " + SCHEMA + ".appointment");
         jdbc.execute("DELETE FROM " + SCHEMA + ".messages");
         jdbc.execute("DELETE FROM " + SCHEMA + ".assignment");
         jdbc.execute("DELETE FROM " + SCHEMA + ".lead_routing");
@@ -38,6 +42,21 @@ public final class RoutingFixtures {
         jdbc.execute("DELETE FROM " + SCHEMA + ".contacts");
         jdbc.execute("UPDATE " + SCHEMA + ".rep_profile SET status = 'ONLINE', last_assigned_at = NULL, "
                 + "max_active_leads = 30, max_new_per_hour = 8, weight = 1.00");
+    }
+
+    /** A WhatsApp business number of the test tenant (numbers belong to the tenant): the channel row that finds the tenant, and its config. */
+    public static void tenantNumber(JdbcTemplate jdbc, String phoneNumberId, boolean isDefault) {
+        jdbc.update("INSERT INTO common.channel_number (provider, external_id, tenant_id, label) VALUES ('WHATSAPP', ?, ?, 'test') "
+                + "ON CONFLICT DO NOTHING", phoneNumberId, TENANT);
+        jdbc.update("INSERT INTO " + SCHEMA + ".whatsapp_config (phone_number_id, is_default, waba_id, access_token_enc, updated_by) "
+                + "VALUES (?, ?, '200000000000001', 'test-token', ?) ON CONFLICT (phone_number_id) DO NOTHING",
+                phoneNumberId, isDefault && !hasDefault(jdbc), MANAGER);
+    }
+
+    /** The tenant has at most one default number: the fixtures keep to that. */
+    private static boolean hasDefault(JdbcTemplate jdbc) {
+        Integer n = jdbc.queryForObject("SELECT count(*) FROM " + SCHEMA + ".whatsapp_config WHERE is_default", Integer.class);
+        return n != null && n > 0;
     }
 
     public static String nextPhone() {
@@ -56,9 +75,9 @@ public final class RoutingFixtures {
         UUID stage = jdbc.queryForObject(
                 "SELECT id FROM " + SCHEMA + ".pipeline_stages WHERE pipeline_id = ? AND code = 'NEW'", UUID.class, pipeline);
         return jdbc.queryForObject(
-                "INSERT INTO " + SCHEMA + ".deals (tenant_id, pipeline_id, stage_id, contact_id, title, channel, product) "
-                        + "VALUES (?, ?, ?, ?, 'Test lead', 'WHATSAPP', ?) RETURNING id",
-                UUID.class, TENANT, pipeline, stage, contactId, product);
+                "INSERT INTO " + SCHEMA + ".deals (tenant_id, pipeline_id, stage_id, contact_id, branch_id, title, channel, product) "
+                        + "VALUES (?, ?, ?, ?, ?, 'Test lead', 'WHATSAPP', ?) RETURNING id",
+                UUID.class, TENANT, pipeline, stage, contactId, MAIN_BRANCH, product);
     }
 
     /** A new open lead with its own contact */

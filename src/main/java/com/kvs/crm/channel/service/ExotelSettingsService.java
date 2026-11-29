@@ -17,6 +17,7 @@ import java.time.Clock;
 import java.time.Instant;
 import java.util.Base64;
 import java.util.List;
+import java.util.Optional;
 import java.util.regex.Pattern;
 
 /**
@@ -29,6 +30,8 @@ public class ExotelSettingsService {
 
     static final String AREA = "exotel";
     static final String PROVIDER = "EXOTEL";
+    /** The most ExoPhones one tenant may have */
+    static final int LIMIT = 10;
     private static final Pattern EXOPHONE = Pattern.compile("^\\+[0-9]{8,15}$");
     private static final SecureRandom RANDOM = new SecureRandom();
 
@@ -72,30 +75,95 @@ public class ExotelSettingsService {
                 state.current().updatedAt(), state.current().updatedBy(), state.previousUntil());
     }
 
-    /** Saves this tenant's ExoPhone. It is also the number the Exotel webhooks use to find the tenant. */
+    /** One ExoPhone, as the Calls page lists it (docs/plans/10-multiple-numbers.md). */
+    public record ExophoneView(String exophone, String label, String whatsappPhoneNumberId, Instant updatedAt) {
+    }
+
+    /** The single-ExoPhone Settings page: saves an ExoPhone, or keeps the one already saved. */
     public ExotelView saveExophone(UserRef caller, String exophone) {
+        addExophone(caller, exophone, null, null);
+        return view(caller);
+    }
+
+    /** Every ExoPhone of the tenant. */
+    public List<ExophoneView> listExophones(UserRef caller) {
+        access.requireAdmin(caller);
+        return jdbc.query("SELECT e.exophone, e.label, e.whatsapp_phone_number_id, e.updated_at FROM exotel_config e "
+                        + "ORDER BY e.exophone",
+                (rs, i) -> new ExophoneView(rs.getString("exophone"), rs.getString("label"), rs.getString("whatsapp_phone_number_id"),
+                        rs.getTimestamp("updated_at").toInstant()));
+    }
+
+    /**
+     * Adds an ExoPhone to the tenant, or updates one already saved. Its WhatsApp number, for missed-call templates, can be
+     * any of the tenant's numbers.
+     */
+    public ExophoneView addExophone(UserRef caller, String exophone, String label, String whatsappPhoneNumberId) {
         access.requireAdmin(caller);
         String number = exophone == null ? "" : exophone.trim();
         if (!EXOPHONE.matcher(number).matches()) {
             throw ApiException.badRequest("exophone_not_e164", "The ExoPhone is in international form, for example +919900000091.");
         }
         String tenant = TenantContext.current().orElseThrow(() -> new IllegalStateException("No tenant in context"));
+        Optional<String> saved = jdbc.queryForList("SELECT exophone FROM exotel_config WHERE exophone = ?", String.class, number)
+                .stream().findFirst();
         List<String> owners = jdbc.queryForList(
-                "SELECT tenant_id FROM common.channel_number WHERE provider = ? AND external_id = ?", String.class, PROVIDER, number);
+                "SELECT tenant_id FROM common.channel_number WHERE provider = ? AND external_id = ?", String.class, PROVIDER, digits(number));
         if (!owners.isEmpty() && !owners.get(0).equals(tenant)) {
             throw ApiException.conflict("exophone_owned_elsewhere", "This ExoPhone is already connected to another account.");
         }
+        if (saved.isEmpty() && countExophones() >= LIMIT) {
+            throw ApiException.conflict("too_many_numbers", "This account already has the most ExoPhones it can have.");
+        }
+        String paired = trimToNull(whatsappPhoneNumberId);
+        if (paired != null && jdbc.queryForObject("SELECT count(*) FROM whatsapp_config WHERE phone_number_id = ?",
+                Integer.class, paired) == 0) {
+            throw ApiException.badRequest("whatsapp_number_not_found", "The WhatsApp number for missed calls is not connected.");
+        }
+        String name = trimToNull(label);
         tx.executeWithoutResult(status -> {
-            for (String old : jdbc.queryForList("SELECT exophone FROM exotel_config", String.class)) {
-                jdbc.update("DELETE FROM common.channel_number WHERE provider = ? AND external_id = ? AND tenant_id = ?", PROVIDER, old, tenant);
-            }
-            jdbc.update("DELETE FROM exotel_config");
+            // The Exotel webhooks look the tenant up by the digits of the ExoPhone, so that is what is stored
             jdbc.update("INSERT INTO common.channel_number (provider, external_id, tenant_id, label) VALUES (?, ?, ?, 'ExoPhone') "
-                    + "ON CONFLICT (provider, external_id) DO UPDATE SET label = EXCLUDED.label", PROVIDER, number, tenant);
-            jdbc.update("INSERT INTO exotel_config (exophone, updated_by, updated_at) VALUES (?, ?, now())", number, caller.id());
-            audit(caller, "exophone_saved", "{exophone}");
+                    + "ON CONFLICT (provider, external_id) DO UPDATE SET label = EXCLUDED.label", PROVIDER, digits(number), tenant);
+            jdbc.update("INSERT INTO exotel_config (exophone, label, whatsapp_phone_number_id, updated_by, updated_at) "
+                            + "VALUES (?, ?, ?, ?, now()) "
+                            + "ON CONFLICT (exophone) DO UPDATE SET label = EXCLUDED.label, "
+                            + "whatsapp_phone_number_id = EXCLUDED.whatsapp_phone_number_id, updated_by = EXCLUDED.updated_by, updated_at = now()",
+                    number, name, paired, caller.id());
+            audit(caller, saved.isPresent() ? "exophone_updated" : "exophone_added", "{exophone}");
         });
-        return view(caller);
+        return listExophones(caller).stream().filter(e -> e.exophone().equals(number)).findFirst().orElseThrow();
+    }
+
+    /** Removes an ExoPhone. Calls to it stop reaching this tenant. */
+    public void removeExophone(UserRef caller, String exophone) {
+        access.requireAdmin(caller);
+        String tenant = TenantContext.current().orElseThrow(() -> new IllegalStateException("No tenant in context"));
+        int removed = jdbc.update("DELETE FROM exotel_config WHERE exophone = ?", exophone);
+        if (removed == 0) {
+            throw new ApiException(HttpStatus.NOT_FOUND, "exophone_not_found", "No ExoPhone with that number is saved.");
+        }
+        tx.executeWithoutResult(status -> {
+            jdbc.update("DELETE FROM common.channel_number WHERE provider = ? AND external_id = ? AND tenant_id = ?",
+                    PROVIDER, digits(exophone), tenant);
+            audit(caller, "exophone_removed", "{exophone}");
+        });
+    }
+
+    private int countExophones() {
+        Integer n = jdbc.queryForObject("SELECT count(*) FROM exotel_config", Integer.class);
+        return n == null ? 0 : n;
+    }
+
+    private static String digits(String number) {
+        return number.replaceAll("[^0-9]", "");
+    }
+
+    private static String trimToNull(String value) {
+        if (value == null || value.isBlank()) {
+            return null;
+        }
+        return value.trim();
     }
 
     /**

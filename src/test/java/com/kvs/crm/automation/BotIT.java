@@ -51,8 +51,8 @@ class BotIT {
                 + "VALUES ('WHATSAPP', '1472233762638906', ?, 'test') ON CONFLICT DO NOTHING", TENANT);
         contact = contact(jdbc, "+919900000555", null);
         conversation = jdbc.queryForObject(
-                "INSERT INTO " + SCHEMA + ".conversations (tenant_id, contact_id, last_inbound_at) VALUES (?, ?, ?) RETURNING id",
-                UUID.class, TENANT, contact, Timestamp.from(NOW));
+                "INSERT INTO " + SCHEMA + ".conversations (tenant_id, contact_id, branch_id, last_inbound_at) VALUES (?, ?, ?, ?) RETURNING id",
+                UUID.class, TENANT, contact, com.kvs.crm.routing.RoutingFixtures.MAIN_BRANCH, Timestamp.from(NOW));
         deal = lead(jdbc, contact, null);
         jdbc.update("UPDATE " + SCHEMA + ".deals SET conversation_id = ? WHERE id = ?", conversation, deal);
         when(whatsapp.sendButtons(anyString(), anyString(), anyString(), anyList())).thenReturn("wamid.BTN1");
@@ -118,6 +118,82 @@ class BotIT {
         assertThat(late).isEqualTo(1);
         assertThat(step()).isEqualTo("DONE");
         assertThat(owner()).isNotNull();
+    }
+
+    // ---- "Which branch?" (numbers belong to the tenant, so the customer picks the branch) ----
+
+    /** A second active branch for one test. The leads are cleaned first, because they point at it. */
+    private UUID withSecondBranch(Runnable test) {
+        jdbc.update("DELETE FROM " + SCHEMA + ".branch WHERE code = 'TEST-SECOND'");
+        UUID second = jdbc.queryForObject("INSERT INTO " + SCHEMA + ".branch (tenant_id, code, name) VALUES (?, 'TEST-SECOND', 'Second') "
+                + "RETURNING id", UUID.class, TENANT);
+        try {
+            test.run();
+        } finally {
+            cleanLeads(jdbc);
+            jdbc.update("DELETE FROM " + SCHEMA + ".bot_session");
+            jdbc.update("DELETE FROM " + SCHEMA + ".branch WHERE code = 'TEST-SECOND'");
+        }
+        return second;
+    }
+
+    private UUID branchOf(String table, UUID id) {
+        return jdbc.queryForObject("SELECT branch_id FROM " + SCHEMA + "." + table + " WHERE id = ?", UUID.class, id);
+    }
+
+    @Test
+    void withOneBranchTheBotDoesNotAskForTheBranch() {
+        TenantContext.runAs(TENANT, () -> bot.start(contact, deal, conversation, NOW));
+        TenantContext.runAs(TENANT, () -> bot.onCustomerReply(contact, "lang:en", NOW));
+        TenantContext.runAs(TENANT, () -> bot.onCustomerReply(contact, "prod:product-a", NOW));
+
+        assertThat(step()).isEqualTo("DONE");
+        verify(whatsapp, times(1)).sendList(anyString(), anyString(), anyString(), anyString(), anyList());
+    }
+
+    @Test
+    void withTwoBranchesTheBotAsksAndMovesTheLeadAndItsConversation() {
+        withSecondBranch(() -> {
+            UUID second = jdbc.queryForObject("SELECT id FROM " + SCHEMA + ".branch WHERE code = 'TEST-SECOND'", UUID.class);
+            // Two lists go out (product, then branch), each with its own message id
+            when(whatsapp.sendList(anyString(), anyString(), anyString(), anyString(), anyList())).thenReturn("wamid.LST1", "wamid.LST2");
+            TenantContext.runAs(TENANT, () -> bot.start(contact, deal, conversation, NOW));
+            TenantContext.runAs(TENANT, () -> bot.onCustomerReply(contact, "lang:en", NOW));
+            TenantContext.runAs(TENANT, () -> bot.onCustomerReply(contact, "prod:product-a", NOW));
+            assertThat(step()).isEqualTo("ASK_BRANCH");
+            verify(whatsapp, times(2)).sendList(anyString(), anyString(), anyString(), anyString(), anyList());
+
+            TenantContext.runAs(TENANT, () -> bot.onCustomerReply(contact, "branch:" + second, NOW));
+
+            assertThat(step()).isEqualTo("DONE");
+            assertThat(branchOf("deals", deal)).isEqualTo(second);
+            assertThat(branchOf("conversations", conversation)).isEqualTo(second);
+            // Nobody works at the new branch, so the lead waits in the queue instead of going to a Main branch rep
+            assertThat(owner()).isNull();
+        });
+    }
+
+    @Test
+    void aCustomerWithAConversationInTheChosenBranchKeepsOneConversationThere() {
+        withSecondBranch(() -> {
+            UUID second = jdbc.queryForObject("SELECT id FROM " + SCHEMA + ".branch WHERE code = 'TEST-SECOND'", UUID.class);
+            // Two lists go out (product, then branch), each with its own message id
+            when(whatsapp.sendList(anyString(), anyString(), anyString(), anyString(), anyList())).thenReturn("wamid.LST1", "wamid.LST2");
+            UUID earlier = jdbc.queryForObject("INSERT INTO " + SCHEMA + ".conversations (tenant_id, contact_id, branch_id, last_inbound_at) "
+                    + "VALUES (?, ?, ?, ?) RETURNING id", UUID.class, TENANT, contact, second, Timestamp.from(NOW.minus(Duration.ofDays(3))));
+            TenantContext.runAs(TENANT, () -> bot.start(contact, deal, conversation, NOW));
+            TenantContext.runAs(TENANT, () -> bot.onCustomerReply(contact, "lang:en", NOW));
+            TenantContext.runAs(TENANT, () -> bot.onCustomerReply(contact, "prod:product-a", NOW));
+
+            TenantContext.runAs(TENANT, () -> bot.onCustomerReply(contact, "branch:" + second, NOW));
+
+            assertThat(branchOf("deals", deal)).isEqualTo(second);
+            assertThat(jdbc.queryForObject("SELECT conversation_id FROM " + SCHEMA + ".deals WHERE id = ?", UUID.class, deal)).isEqualTo(earlier);
+            assertThat(jdbc.queryForObject("SELECT count(*) FROM " + SCHEMA + ".conversations WHERE id = ?", Integer.class, conversation)).isZero();
+            // The bot's questions moved with the lead
+            assertThat(jdbc.queryForObject("SELECT count(*) FROM " + SCHEMA + ".messages WHERE conversation_id = ?", Integer.class, earlier))
+                    .isGreaterThanOrEqualTo(3);
+        });
     }
 
     @Test

@@ -14,6 +14,7 @@ import com.kvs.crm.notification.service.LiveEvent;
 import org.springframework.context.ApplicationEventPublisher;
 import com.kvs.crm.routing.service.BusinessHours;
 import com.kvs.crm.routing.service.RoutingEngine;
+import com.kvs.crm.sales.service.LeadBranch;
 import com.kvs.crm.sales.service.LeadService;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -23,6 +24,7 @@ import org.springframework.transaction.annotation.Transactional;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.format.DateTimeFormatter;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
@@ -51,11 +53,13 @@ public class WhatsAppInboundProcessor {
     private final BusinessHours hours;
     private final ContactMessenger messenger;
     private final ApplicationEventPublisher events;
+    private final LeadBranch leadBranch;
 
-    public WhatsAppInboundProcessor(JdbcTemplate jdbc, ContactService contacts, ConversationService conversations,
+    public WhatsAppInboundProcessor(LeadBranch leadBranch, JdbcTemplate jdbc, ContactService contacts, ConversationService conversations,
                                     ConversationRepository conversationRepository, MessageRepository messages, LeadService leads,
                                     RoutingEngine routing, Clock clock, BotService bot, BusinessHours hours,
                                     ContactMessenger messenger, ApplicationEventPublisher events) {
+        this.leadBranch = leadBranch;
         this.jdbc = jdbc;
         this.contacts = contacts;
         this.conversations = conversations;
@@ -88,11 +92,14 @@ public class WhatsAppInboundProcessor {
         }
 
         Contact contact = contacts.findOrCreate(from, fromUserId, profileName);
-        Conversation conversation = conversations.findOrCreate(contact.getId());
+        // Numbers belong to the tenant, so the branch comes from the customer, not from the number they wrote to
+        UUID branch = leadBranch.forContact(contact.getId());
+        Conversation conversation = conversations.findOrCreate(contact.getId(), branch);
 
         Content content = Content.of(message);
         Message stored = new Message();
         stored.setConversationId(conversation.getId());
+        stored.setPhoneNumberId(phoneNumberId);
         stored.setSenderType("customer");
         stored.setContentType(content.type());
         stored.setContentText(content.text());
@@ -118,7 +125,7 @@ public class WhatsAppInboundProcessor {
         conversationRepository.save(conversation);
 
         Instant at = clock.instant();
-        LeadService.Opened opened = leads.open(contact, conversation.getId(), "WHATSAPP", referralSource(message));
+        LeadService.Opened opened = leads.open(contact, conversation.getId(), branch, "WHATSAPP", phoneNumberId, referralSource(message));
         if (opened.created()) {
             // A new lead: the bot qualifies it first (it routes when the bot is done), or routes it now if the bot cannot start
             conversationRepository.flush(); // the bot and routing read and write these rows with plain SQL
@@ -129,20 +136,23 @@ public class WhatsAppInboundProcessor {
                 routing.route(opened.deal().getId(), Set.of(), "NEW", at);
             }
         } else {
-            // A lead that is already open: a reply during a bot session goes to the bot; otherwise nothing happens here
+            // A lead that is already open: a reply during a bot session goes to the bot; otherwise nothing happens here.
+            // The bot may move the conversation to another branch with plain SQL, so write the entity first.
+            conversationRepository.flush();
             bot.onCustomerReply(contact.getId(), content.replyId(), at);
         }
         notifyOwner(contact.getId(), conversation.getId());
     }
 
-    /** Tells the lead's owner, and the managers, that the customer wrote. Sent after the commit, so nothing is sent for a rolled-back message. */
+    /** Tells the lead's owner, and the managers, that the customer wrote. The conversation id is read from the lead, because the bot
+     * may have moved the lead to another branch's conversation. Sent after the commit, so nothing is sent for a rolled-back message. */
     private void notifyOwner(UUID contactId, UUID conversationId) {
         String tenant = TenantContext.current().orElseThrow(() -> new IllegalStateException("No tenant in context"));
-        jdbc.query("SELECT id, assigned_to FROM deals WHERE contact_id = ? AND status = 'open'", rs -> {
+        jdbc.query("SELECT id, assigned_to, conversation_id FROM deals WHERE contact_id = ? AND status = 'open'", rs -> {
             UUID dealId = rs.getObject("id", UUID.class);
             UUID owner = rs.getObject("assigned_to", UUID.class);
             events.publishEvent(LiveEvent.toOwnerAndManagers(tenant, owner, "lead.message",
-                    Map.of("dealId", dealId, "conversationId", conversationId)));
+                    Map.of("dealId", dealId, "conversationId", rs.getObject("conversation_id") == null ? conversationId : rs.getObject("conversation_id", UUID.class))));
         }, contactId);
     }
 

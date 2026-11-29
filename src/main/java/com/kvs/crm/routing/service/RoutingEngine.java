@@ -51,7 +51,7 @@ public class RoutingEngine {
         jdbc.query("SELECT pg_advisory_xact_lock(hashtext(?))", rs -> null, "routing:" + tenant());
 
         Lead lead = jdbc.queryForObject(
-                "SELECT d.contact_id, d.conversation_id, d.assigned_to, d.first_response_at, d.product, c.language "
+                "SELECT d.contact_id, d.conversation_id, d.assigned_to, d.first_response_at, d.product, c.language, d.branch_id "
                         + "FROM deals d JOIN contacts c ON c.id = d.contact_id WHERE d.id = ?",
                 (rs, i) -> new Lead(
                         dealId,
@@ -60,12 +60,14 @@ public class RoutingEngine {
                         rs.getObject("assigned_to", UUID.class),
                         rs.getTimestamp("first_response_at") != null,
                         rs.getString("product"),
-                        rs.getString("language")),
+                        rs.getString("language"),
+                        rs.getObject("branch_id", UUID.class)),
                 dealId);
 
-        List<RepLoad> snapshot = loads.snapshot(now);
+        // The pool is the lead's branch: its reps only
+        List<RepLoad> snapshot = loads.snapshot(now, lead.branchId());
 
-        Optional<UUID> previous = previousOwner(lead.contactId(), now.minus(STICKY_WINDOW));
+        Optional<UUID> previous = previousOwner(lead.contactId(), lead.branchId(), now.minus(STICKY_WINDOW));
         if (previous.isPresent() && !exclude.contains(previous.get())) {
             Optional<RepLoad> sticky = snapshot.stream()
                     .filter(r -> r.userId().equals(previous.get()) && r.inShift())
@@ -85,12 +87,13 @@ public class RoutingEngine {
         jdbc.update("UPDATE lead_routing SET sla_due_at = NULL WHERE deal_id = ?", dealId);
     }
 
-    private Optional<UUID> previousOwner(UUID contactId, Instant since) {
+    /** The sticky owner: the rep who last had this contact's lead in this branch. Another branch's rep never sticks. */
+    private Optional<UUID> previousOwner(UUID contactId, UUID branchId, Instant since) {
         return jdbc.queryForList(
                 "SELECT a.to_user_id FROM assignment a JOIN deals d ON d.id = a.deal_id "
-                        + "WHERE d.contact_id = ? AND a.to_user_id IS NOT NULL AND a.created_at > ? "
+                        + "WHERE d.contact_id = ? AND d.branch_id = ? AND a.to_user_id IS NOT NULL AND a.created_at > ? "
                         + "ORDER BY a.created_at DESC LIMIT 1",
-                UUID.class, contactId, Timestamp.from(since)).stream().findFirst();
+                UUID.class, contactId, branchId, Timestamp.from(since)).stream().findFirst();
     }
 
     private RoutingResult assign(Lead lead, RepLoad rep, String reason, List<RepLoad> snapshot, Instant now) {
@@ -162,7 +165,7 @@ public class RoutingEngine {
     }
 
     private record Lead(UUID dealId, UUID contactId, UUID conversationId, UUID assignedTo, boolean answered,
-                        String product, String language) {
+                        String product, String language, UUID branchId) {
     }
     private static String tenant() {
         return TenantContext.current().orElseThrow(() -> new IllegalStateException("No tenant in context"));

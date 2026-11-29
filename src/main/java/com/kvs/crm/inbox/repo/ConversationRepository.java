@@ -7,5 +7,5 @@ import java.util.Optional;
 import java.util.UUID;
 
 public interface ConversationRepository extends JpaRepository<Conversation, UUID> {
-    Optional<Conversation> findByContactId(UUID contactId);
+    Optional<Conversation> findByContactIdAndBranchId(UUID contactId, UUID branchId);
 }

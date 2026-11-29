@@ -20,9 +20,13 @@ public class Conversation extends TenantOwnedEntity {
     @GeneratedValue(strategy = GenerationType.UUID)
     private UUID id;
 
-    /** One conversation per contact (unique in the schema) */
-    @Column(name = "contact_id", nullable = false, unique = true)
+    /** One conversation per contact and branch (unique in the schema) */
+    @Column(name = "contact_id", nullable = false)
     private UUID contactId;
+
+    /** The branch this conversation belongs to. Contacts are tenant-wide; conversations are per branch. */
+    @Column(name = "branch_id", nullable = false)
+    private UUID branchId;
 
     @Column(nullable = false)
     private String status = "open";
@@ -61,7 +65,8 @@ public class Conversation extends TenantOwnedEntity {
     @Column(name = "updated_at", nullable = false)
     private Instant updatedAt = Instant.now();
 
-    public Conversation(UUID contactId) {
+    public Conversation(UUID contactId, UUID branchId) {
         this.contactId = contactId;
+        this.branchId = branchId;
     }
 }

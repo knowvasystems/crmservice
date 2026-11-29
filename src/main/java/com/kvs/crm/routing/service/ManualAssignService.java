@@ -17,7 +17,7 @@ import java.time.Instant;
 import java.util.UUID;
 
 /**
- * A manager gives an open lead to a rep. The reason is required and kept in the assignment history, with the manager as
+ * A manager gives an open lead to a rep. The reason is optional and, when given, kept in the assignment history, with the manager as
  * the one who made the change. This bypasses the engine, as 04-routing-engine.md describes.
  */
 @Service
@@ -37,9 +37,7 @@ public class ManualAssignService {
     @Transactional
     public void reassign(UserRef caller, UUID dealId, UUID toUser, String note, Instant now) {
         access.requireManager(caller);
-        if (note == null || note.isBlank()) {
-            throw ApiException.badRequest("reason_required", "A reason is required for a manual assignment");
-        }
+        String reason = note == null || note.isBlank() ? null : note.trim();
         String status = jdbc.query("SELECT status FROM deals WHERE id = ?", rs -> rs.next() ? rs.getString(1) : null, dealId);
         if (status == null) {
             throw ApiException.notFound();
@@ -47,10 +45,10 @@ public class ManualAssignService {
         if (!"open".equals(status)) {
             throw ApiException.conflict("lead_closed", "Only open leads can be assigned");
         }
-        Boolean isRep = jdbc.queryForObject(
-                "SELECT EXISTS (SELECT 1 FROM common.users WHERE id = ? AND role = 'REP' AND active)", Boolean.class, toUser);
-        if (!Boolean.TRUE.equals(isRep)) {
-            throw ApiException.badRequest("not_a_rep", "The target is not an active rep");
+        Boolean isAssignable = jdbc.queryForObject(
+                "SELECT EXISTS (SELECT 1 FROM common.users WHERE id = ? AND role IN ('REP', 'MANAGER') AND active)", Boolean.class, toUser);
+        if (!Boolean.TRUE.equals(isAssignable)) {
+            throw ApiException.badRequest("not_a_rep", "The target is not an active rep or manager");
         }
 
         String tenant = TenantContext.current().orElseThrow(() -> new IllegalStateException("No tenant in context"));
@@ -62,8 +60,8 @@ public class ManualAssignService {
         jdbc.update("INSERT INTO lead_routing (deal_id, tenant_id, assigned_at, queued_at) VALUES (?, ?, ?, NULL) "
                 + "ON CONFLICT (deal_id) DO UPDATE SET assigned_at = EXCLUDED.assigned_at, queued_at = NULL", dealId, tenant, at);
         jdbc.update("INSERT INTO assignment (tenant_id, deal_id, from_user_id, to_user_id, reason, note, created_by, created_at) "
-                + "VALUES (?, ?, ?, ?, 'MANUAL', ?, ?, ?)", tenant, dealId, from, toUser, note.trim(), caller.id(), at);
-        Map<String, Object> data = Map.of("dealId", dealId, "reason", note.trim());
+                + "VALUES (?, ?, ?, ?, 'MANUAL', ?, ?, ?)", tenant, dealId, from, toUser, reason, caller.id(), at);
+        Map<String, Object> data = Map.of("dealId", dealId, "reason", reason == null ? "Assigned by a manager" : reason);
         events.publishEvent(LiveEvent.toOwnerAndManagers(tenant, toUser, "lead.reassigned", data));
         if (from != null && !from.equals(toUser)) {
             events.publishEvent(LiveEvent.toRep(tenant, from, "lead.reassigned", data));

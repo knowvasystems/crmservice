@@ -17,6 +17,9 @@ import org.springframework.context.annotation.Import;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.ActiveProfiles;
 
+import java.sql.Timestamp;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.UUID;
 
 import static com.kvs.crm.routing.RoutingFixtures.*;
@@ -72,6 +75,107 @@ class LeadApiIT {
 
         var all = TenantContext.callAs(TENANT, () -> queries.list(MANAGER_USER, "all", null, null, 0, 50, NOW));
         assertThat(all.items()).hasSize(2);
+    }
+
+    /** A lead whose conversation last had a message at the given time */
+    private UUID leadWithLastMessage(Instant lastMessage) {
+        UUID lead = newLead(jdbc, null, null);
+        UUID contact = jdbc.queryForObject("SELECT contact_id FROM " + SCHEMA + ".deals WHERE id = ?", UUID.class, lead);
+        UUID conversation = jdbc.queryForObject("INSERT INTO " + SCHEMA + ".conversations (tenant_id, contact_id, branch_id, "
+                + "last_inbound_at, last_message_at) VALUES (?, ?, ?, ?, ?) RETURNING id", UUID.class, TENANT, contact, MAIN_BRANCH,
+                Timestamp.from(lastMessage), Timestamp.from(lastMessage));
+        jdbc.update("UPDATE " + SCHEMA + ".deals SET conversation_id = ? WHERE id = ?", conversation, lead);
+        return lead;
+    }
+
+    @Test
+    void theInboxSortedRecentPutsTheNewestMessageFirst() {
+        UUID older = leadWithLastMessage(NOW.minus(Duration.ofHours(2)));
+        UUID newest = leadWithLastMessage(NOW.minus(Duration.ofMinutes(5)));
+        UUID middle = leadWithLastMessage(NOW.minus(Duration.ofMinutes(40)));
+
+        var recent = TenantContext.callAs(TENANT, () -> queries.list(MANAGER_USER, "all", null, null, null, "recent", 0, 50, NOW));
+
+        assertThat(recent.items()).extracting(row -> row.get("id")).containsExactly(newest, middle, older);
+    }
+
+    // ---- which business number a lead came in on and replies go from (plan 10, phase 3) ----
+
+    private static final String FRONT_DESK = "1000000000000771";
+    private static final String SALES_LINE = "1000000000000772";
+    private static final String EXOPHONE = "+918000000771";
+
+    private void removeTestNumbers() {
+        jdbc.update("DELETE FROM " + SCHEMA + ".exotel_config WHERE exophone = ?", EXOPHONE);
+        jdbc.update("UPDATE " + SCHEMA + ".conversations SET phone_number_id = NULL WHERE phone_number_id IN (?, ?)", FRONT_DESK, SALES_LINE);
+        jdbc.update("DELETE FROM " + SCHEMA + ".whatsapp_config WHERE phone_number_id IN (?, ?)", FRONT_DESK, SALES_LINE);
+        jdbc.update("DELETE FROM common.channel_number WHERE provider = 'WHATSAPP' AND external_id IN (?, ?)", FRONT_DESK, SALES_LINE);
+    }
+
+    @Test
+    void aLeadShowsTheLabelOfTheNumberItCameInOnAndTheNumberRepliesGoFrom() {
+        removeTestNumbers();
+        try {
+            tenantNumber(jdbc, FRONT_DESK, false);
+            tenantNumber(jdbc, SALES_LINE, false);
+            jdbc.update("UPDATE " + SCHEMA + ".whatsapp_config SET label = 'Front desk', display_phone = '+91 80000 00771' WHERE phone_number_id = ?", FRONT_DESK);
+            jdbc.update("UPDATE " + SCHEMA + ".whatsapp_config SET label = NULL, display_phone = '+91 80000 00772' WHERE phone_number_id = ?", SALES_LINE);
+
+            UUID lead = leadWithLastMessage(NOW.minus(Duration.ofMinutes(5)));
+            owns(jdbc, lead, RAVI);
+            jdbc.update("UPDATE " + SCHEMA + ".deals SET entry_number = ? WHERE id = ?", FRONT_DESK, lead);
+            jdbc.update("UPDATE " + SCHEMA + ".conversations SET phone_number_id = ? WHERE id = (SELECT conversation_id FROM "
+                    + SCHEMA + ".deals WHERE id = ?)", SALES_LINE, lead);
+
+            var row = TenantContext.callAs(TENANT, () -> queries.list(REP_RAVI, "mine", null, null, 0, 50, NOW)).items().get(0);
+            assertThat(row.get("entryLabel")).isEqualTo("Front desk");
+            assertThat(row.get("entryPhone")).isEqualTo("+91 80000 00771");
+            assertThat((Integer) row.get("numberCount")).isGreaterThanOrEqualTo(2);
+
+            // The reply goes from the number the customer last wrote to; without a label, its phone is shown
+            var detail = TenantContext.callAs(TENANT, () -> queries.detail(REP_RAVI, lead, NOW));
+            assertThat(detail.get("replyNumberLabel")).isEqualTo("+91 80000 00772");
+            assertThat((Integer) detail.get("whatsappNumberCount")).isGreaterThanOrEqualTo(2);
+
+            // A call lead shows the ExoPhone's label
+            jdbc.update("INSERT INTO " + SCHEMA + ".exotel_config (exophone, label, updated_by) VALUES (?, 'Ward line', ?)", EXOPHONE, MANAGER);
+            jdbc.update("UPDATE " + SCHEMA + ".deals SET channel = 'CALL', entry_number = ? WHERE id = ?", EXOPHONE, lead);
+            var call = TenantContext.callAs(TENANT, () -> queries.detail(REP_RAVI, lead, NOW));
+            assertThat(call.get("entryLabel")).isEqualTo("Ward line");
+            assertThat(call.get("entryPhone")).isEqualTo(EXOPHONE);
+        } finally {
+            cleanLeads(jdbc);
+            removeTestNumbers();
+        }
+    }
+
+    @Test
+    void aLeadWithoutAConversationHasNoReplyNumber() {
+        UUID lead = leadOwnedBy(RAVI);
+        var detail = TenantContext.callAs(TENANT, () -> queries.detail(REP_RAVI, lead, NOW));
+        assertThat(detail.get("replyNumberLabel")).isNull();
+        assertThat(detail.get("entryLabel")).isNull();
+    }
+
+    @Test
+    void aProductLeadKeepsItsQuantitySizeAndDeliveryAddressUntilItCloses() {
+        UUID lead = leadOwnedBy(RAVI);
+
+        TenantContext.runAs(TENANT, () -> stages.setOrder(REP_RAVI, lead, 3, "  M ", "  12 MG Road, Pune ", NOW));
+
+        var detail = TenantContext.callAs(TENANT, () -> queries.detail(REP_RAVI, lead, NOW));
+        assertThat(detail.get("quantity")).isEqualTo(3);
+        assertThat(detail.get("size")).isEqualTo("M");
+        assertThat(detail.get("deliveryAddress")).isEqualTo("12 MG Road, Pune");
+
+        assertThatThrownBy(() -> TenantContext.runAs(TENANT, () -> stages.setOrder(REP_RAVI, lead, 0, null, null, NOW)))
+                .isInstanceOf(ApiException.class)
+                .extracting("code").isEqualTo("quantity_range");
+
+        jdbc.update("UPDATE " + SCHEMA + ".deals SET status = 'won' WHERE id = ?", lead);
+        assertThatThrownBy(() -> TenantContext.runAs(TENANT, () -> stages.setOrder(REP_RAVI, lead, 1, null, null, NOW)))
+                .isInstanceOf(ApiException.class)
+                .extracting("code").isEqualTo("lead_closed");
     }
 
     @Test
@@ -160,14 +264,28 @@ class LeadApiIT {
 
         assertThatThrownBy(() -> TenantContext.runAs(TENANT, () -> assigns.reassign(REP_RAVI, lead, MEENA, "try", NOW)))
                 .isInstanceOf(ApiException.class).extracting("code").isEqualTo("managers_only");
-        assertThatThrownBy(() -> TenantContext.runAs(TENANT, () -> assigns.reassign(MANAGER_USER, lead, MEENA, "  ", NOW)))
-                .isInstanceOf(ApiException.class).extracting("code").isEqualTo("reason_required");
+        // the reason is optional: a blank one is accepted and stored as no note
+        TenantContext.runAs(TENANT, () -> assigns.reassign(MANAGER_USER, lead, MEENA, "  ", NOW));
+        assertThat(jdbc.queryForObject("SELECT note FROM " + SCHEMA + ".assignment WHERE deal_id = ? ORDER BY created_at DESC LIMIT 1", String.class, lead)).isNull();
 
         TenantContext.runAs(TENANT, () -> assigns.reassign(MANAGER_USER, lead, MEENA, "Meena speaks Hindi", NOW));
 
         assertThat(jdbc.queryForObject("SELECT assigned_to FROM " + SCHEMA + ".deals WHERE id = ?", UUID.class, lead)).isEqualTo(MEENA);
         var history = TenantContext.callAs(TENANT, () -> queries.detail(MANAGER_USER, lead, NOW)).get("history");
         assertThat(history.toString()).contains("MANUAL").contains("Meena speaks Hindi");
+    }
+
+    @Test
+    void managersCanBeAssignedAndAreListedForTheAssignPicker() {
+        UUID lead = leadOwnedBy(RAVI);
+        TenantContext.runAs(TENANT, () -> assigns.reassign(MANAGER_USER, lead, MANAGER, "Front desk takes it", NOW));
+        assertThat(jdbc.queryForObject("SELECT assigned_to FROM " + SCHEMA + ".deals WHERE id = ?", UUID.class, lead)).isEqualTo(MANAGER);
+
+        var people = TenantContext.callAs(TENANT, () -> team.assignees(NOW));
+        assertThat(people.stream().filter(p -> MANAGER.equals(p.get("userId"))).findFirst().orElseThrow().get("role")).isEqualTo("MANAGER");
+        assertThat(people.stream().filter(p -> RAVI.equals(p.get("userId"))).findFirst().orElseThrow().get("role")).isEqualTo("REP");
+        // the team board itself stays reps only: managers have no capacity to show
+        assertThat(TenantContext.callAs(TENANT, () -> team.board(NOW)).stream().map(r -> r.get("userId"))).doesNotContain(MANAGER);
     }
 
     @Test

@@ -14,7 +14,7 @@ public class QueueDrain {
 
     static final int BATCH = 50;
 
-    private record Queued(UUID dealId, String product, String language) {
+    private record Queued(UUID dealId, String product, String language, UUID branchId) {
     }
 
     private final JdbcTemplate jdbc;
@@ -30,20 +30,22 @@ public class QueueDrain {
     /** Returns how many queued leads were assigned */
     public int drain(Instant now) {
         List<Queued> queue = jdbc.query(
-                "SELECT d.id, d.product, c.language FROM lead_routing r "
+                "SELECT d.id, d.product, c.language, d.branch_id FROM lead_routing r "
                         + "JOIN deals d ON d.id = r.deal_id JOIN contacts c ON c.id = d.contact_id "
                         + "WHERE r.queued_at IS NOT NULL AND d.status = 'open' AND d.assigned_to IS NULL "
                         + "ORDER BY r.queued_at LIMIT ?",
-                (rs, i) -> new Queued(rs.getObject("id", UUID.class), rs.getString("product"), rs.getString("language")),
+                (rs, i) -> new Queued(rs.getObject("id", UUID.class), rs.getString("product"), rs.getString("language"),
+                        rs.getObject("branch_id", UUID.class)),
                 BATCH);
         int assigned = 0;
         for (Queued lead : queue) {
-            // Re-read the loads for every lead: each assignment changes them
-            if (RoutingPolicy.choose(loads.snapshot(now), Set.of(), lead.language(), lead.product()).isEmpty()) {
-                break;
+            // Re-read the loads of the lead's branch for every lead: each assignment changes them. A branch with no
+            // free rep does not hold back the other branches' queues.
+            if (RoutingPolicy.choose(loads.snapshot(now, lead.branchId()), Set.of(), lead.language(), lead.product()).isEmpty()) {
+                continue;
             }
             if (routing.route(lead.dealId(), Set.of(), "QUEUE_DRAIN", now).isQueued()) {
-                break;
+                continue;
             }
             assigned++;
         }

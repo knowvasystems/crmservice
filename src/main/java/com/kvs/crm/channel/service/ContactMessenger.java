@@ -20,10 +20,12 @@ public class ContactMessenger {
 
     private final JdbcTemplate jdbc;
     private final WhatsAppClient whatsapp;
+    private final SendingNumber sendingNumber;
 
-    public ContactMessenger(JdbcTemplate jdbc, WhatsAppClient whatsapp) {
+    public ContactMessenger(JdbcTemplate jdbc, WhatsAppClient whatsapp, SendingNumber sendingNumber) {
         this.jdbc = jdbc;
         this.whatsapp = whatsapp;
+        this.sendingNumber = sendingNumber;
     }
 
     public String sendText(UUID contactId, String body) {
@@ -60,23 +62,52 @@ public class ContactMessenger {
         return whatsapp.sendTemplate(target.phoneNumberId(), target.to(), name, "en", params);
     }
 
-    private record Target(String phoneNumberId, String to) {
+    /** conversationId is null when the contact has no conversation yet, so there is no thread to store a message in */
+    private record Target(String phoneNumberId, String to, UUID conversationId) {
     }
 
+    /**
+     * Sends free-form text and stores it in the contact's conversation, so it shows in the thread (a booking confirmation
+     * inside the 24-hour window).
+     */
+    public String sendTextRecorded(UUID contactId, String body, Instant now) {
+        Target target = target(contactId);
+        String metaId = whatsapp.sendText(target.phoneNumberId(), target.to(), body);
+        recordIfConversation(target, "text", body, metaId, now);
+        return metaId;
+    }
+
+    /** Sends an approved template and stores its text in the contact's conversation. shownText is what the customer reads. */
+    public String sendTemplateRecorded(UUID contactId, String name, List<String> params, String shownText, Instant now) {
+        Target target = target(contactId);
+        String metaId = whatsapp.sendTemplate(target.phoneNumberId(), target.to(), name, "en", params);
+        recordIfConversation(target, "template", shownText, metaId, now);
+        return metaId;
+    }
+
+    private void recordIfConversation(Target target, String contentType, String body, String metaId, Instant now) {
+        if (target.conversationId() != null) {
+            recordBotMessage(target.conversationId(), contentType, body, metaId, now);
+        }
+    }
+
+    /**
+     * The contact's most recent conversation (a contact can have one per branch), and the number to send from. A contact
+     * has no number of its own: the number follows the conversation, as SendingNumber says.
+     */
     private Target target(UUID contactId) {
         String phone = jdbc.queryForObject("SELECT phone FROM contacts WHERE id = ?", String.class, contactId);
         String to = phone == null ? "" : phone.replaceAll("[^0-9]", "");
         if (to.isEmpty()) {
             throw new IllegalStateException("The contact has no phone number");
         }
-        String tenant = TenantContext.current().orElseThrow(() -> new IllegalStateException("No tenant in context"));
-        String phoneNumberId = jdbc.queryForList(
-                        "SELECT COALESCE((SELECT c.phone_number_id FROM conversations c WHERE c.contact_id = ?), "
-                                + "(SELECT n.external_id FROM common.channel_number n "
-                                + "WHERE n.provider = 'WHATSAPP' AND n.tenant_id = ? ORDER BY n.external_id LIMIT 1))",
-                        String.class, contactId, tenant)
-                .stream().filter(Objects::nonNull).findFirst()
-                .orElseThrow(() -> new IllegalStateException("No WhatsApp number is set up for this tenant"));
-        return new Target(phoneNumberId, to);
+        List<UUID> conversations = jdbc.queryForList(
+                "SELECT id FROM conversations WHERE contact_id = ? ORDER BY last_inbound_at DESC NULLS LAST, created_at DESC LIMIT 1",
+                UUID.class, contactId);
+        if (conversations.isEmpty()) {
+            // Nothing said yet: the tenant's default number
+            return new Target(sendingNumber.forTenant(), to, null);
+        }
+        return new Target(sendingNumber.forConversation(conversations.get(0)), to, conversations.get(0));
     }
 }

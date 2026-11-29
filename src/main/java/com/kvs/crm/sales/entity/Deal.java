@@ -34,6 +34,14 @@ public class Deal extends TenantOwnedEntity {
     @Column(name = "conversation_id")
     private UUID conversationId;
 
+    /** The branch the lead came in on. Its routing pool is that branch's reps. */
+    @Column(name = "branch_id", nullable = false)
+    private UUID branchId;
+
+    /** The WhatsApp phone_number_id, or the ExoPhone in E.164, the lead came in on */
+    @Column(name = "entry_number")
+    private String entryNumber;
+
     @Column(nullable = false)
     private String title;
 

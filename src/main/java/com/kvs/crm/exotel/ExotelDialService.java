@@ -11,6 +11,7 @@ import com.kvs.crm.inbox.service.ConversationService;
 import com.kvs.crm.routing.service.LoadCalculator;
 import com.kvs.crm.routing.service.RepLoad;
 import com.kvs.crm.routing.service.RoutingEngine;
+import com.kvs.crm.sales.service.LeadBranch;
 import com.kvs.crm.sales.service.LeadService;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
@@ -42,10 +43,12 @@ public class ExotelDialService {
     private final LoadCalculator loads;
     private final WebhookEventRepository events;
     private final ObjectMapper json;
+    private final LeadBranch leadBranch;
 
-    public ExotelDialService(JdbcTemplate jdbc, ContactService contacts, ConversationService conversations,
+    public ExotelDialService(LeadBranch leadBranch, JdbcTemplate jdbc, ContactService contacts, ConversationService conversations,
                              ConversationRepository conversationRepository, LeadService leads, RoutingEngine routing,
                              LoadCalculator loads, WebhookEventRepository events, ObjectMapper json) {
+        this.leadBranch = leadBranch;
         this.jdbc = jdbc;
         this.contacts = contacts;
         this.conversations = conversations;
@@ -66,8 +69,10 @@ public class ExotelDialService {
     @Transactional
     public String dialList(Map<String, String> params, Instant now) {
         Contact contact = contacts.findOrCreate(params.get("From"), null, null);
-        Conversation conversation = conversations.findOrCreate(contact.getId());
-        LeadService.Opened opened = leads.open(contact, conversation.getId(), "CALL", "exophone:" + digits(params.get("To")));
+        // ExoPhones belong to the tenant: the caller's open lead decides the branch, else the first branch
+        UUID branch = leadBranch.forContact(contact.getId());
+        Conversation conversation = conversations.findOrCreate(contact.getId(), branch);
+        LeadService.Opened opened = leads.open(contact, conversation.getId(), branch, "CALL", "+" + digits(params.get("To")), null);
         conversationRepository.flush(); // routing reads and writes these rows with plain SQL
 
         UUID dealId = opened.deal().getId();
@@ -82,7 +87,8 @@ public class ExotelDialService {
         if (owner != null) {
             addPhone(numbers, owner);
         }
-        List<RepLoad> extras = loads.snapshot(now).stream()
+        // Extra numbers come from the branch's reps only, like the routing pool
+        List<RepLoad> extras = loads.snapshot(now, branch).stream()
                 .filter(r -> r.inShift() && r.underCapacity() && !r.userId().equals(ownerToSkip))
                 .sorted(Comparator.comparingDouble(RepLoad::loadScore))
                 .limit(EXTRA_REPS)

@@ -2,6 +2,7 @@ package com.kvs.crm.sales.service;
 
 import com.kvs.crm.auth.service.LeadAccess;
 import com.kvs.crm.auth.service.UserDirectory.UserRef;
+import com.kvs.crm.channel.service.SendingNumber;
 import com.kvs.crm.web.ApiException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
@@ -24,21 +25,34 @@ public class LeadQueryService {
 
     private static final String ROW_SQL =
             "SELECT d.id, d.title, d.status, d.channel, d.product, d.assigned_to, d.value, d.notes, d.next_follow_up_at, "
+                    + "d.quantity, d.size, d.delivery_address, "
                     + "d.lost_reason, d.first_response_at, d.version, d.conversation_id, s.code AS stage, "
                     + "c.id AS contact_id, c.name AS contact_name, c.phone AS contact_phone, c.language AS contact_language, "
-                    + "cv.last_message_text, cv.last_message_at, cv.last_inbound_at, lr.sla_due_at, lr.queued_at "
+                    + "cv.last_message_text, cv.last_message_at, cv.last_inbound_at, lr.sla_due_at, lr.queued_at, "
+                    + "d.entry_number, b.id AS branch_id, b.name AS branch_name, "
+                    // The number the lead came in on, for people: its label, else its phone (docs/plans/10-multiple-numbers.md)
+                    + "COALESCE(NULLIF(wn.label, ''), wn.display_phone, NULLIF(xn.label, ''), xn.exophone) AS entry_label, "
+                    + "COALESCE(wn.display_phone, xn.exophone) AS entry_phone, "
+                    // How many numbers of the lead's channel the tenant has: the "via" tag is shown only when there are 2 or more
+                    + "CASE WHEN upper(d.channel) = 'CALL' THEN (SELECT count(*) FROM exotel_config) "
+                    + "ELSE (SELECT count(*) FROM whatsapp_config) END AS number_count "
                     + "FROM deals d "
                     + "JOIN pipeline_stages s ON s.id = d.stage_id "
+                    + "JOIN branch b ON b.id = d.branch_id "
                     + "JOIN contacts c ON c.id = d.contact_id "
                     + "LEFT JOIN conversations cv ON cv.id = d.conversation_id "
-                    + "LEFT JOIN lead_routing lr ON lr.deal_id = d.id ";
+                    + "LEFT JOIN lead_routing lr ON lr.deal_id = d.id "
+                    + "LEFT JOIN whatsapp_config wn ON wn.phone_number_id = d.entry_number "
+                    + "LEFT JOIN exotel_config xn ON xn.exophone = d.entry_number ";
 
     private final JdbcTemplate jdbc;
     private final LeadAccess access;
+    private final SendingNumber sendingNumber;
 
-    public LeadQueryService(JdbcTemplate jdbc, LeadAccess access) {
+    public LeadQueryService(JdbcTemplate jdbc, LeadAccess access, SendingNumber sendingNumber) {
         this.jdbc = jdbc;
         this.access = access;
+        this.sendingNumber = sendingNumber;
     }
 
     public record Page(List<Map<String, Object>> items, int page, int size) {
@@ -49,9 +63,40 @@ public class LeadQueryService {
      * Only open leads are listed.
      */
     public Page list(UserRef caller, String scope, String stage, String q, int page, int size, Instant now) {
+        return list(caller, scope, stage, q, null, page, size, now);
+    }
+
+    /**
+     * As above, for one branch when branchId is given. Only the branches the caller works at are listed: an admin sees
+     * every branch. A branch the caller doesn't work at is refused.
+     */
+    public Page list(UserRef caller, String scope, String stage, String q, String branchId, int page, int size, Instant now) {
+        return list(caller, scope, stage, q, branchId, null, page, size, now);
+    }
+
+    /**
+     * sort "recent" orders by the last message, newest first, as WhatsApp does (the Inbox). Anything else, including
+     * null, orders by SLA deadline first (the Queue), then by the last message.
+     */
+    public Page list(UserRef caller, String scope, String stage, String q, String branchId, String sort, int page, int size, Instant now) {
         String effectiveScope = scope == null || scope.isBlank() ? "mine" : scope;
         List<Object> args = new ArrayList<>();
         StringBuilder where = new StringBuilder(" WHERE d.status = 'open'");
+        if (!"ADMIN".equals(caller.role())) {
+            where.append(" AND d.branch_id IN (SELECT ub.branch_id FROM user_branch ub WHERE ub.user_id = CAST(? AS uuid))");
+            args.add(caller.id().toString());
+        }
+        if (branchId != null && !branchId.isBlank()) {
+            if (!"ADMIN".equals(caller.role())) {
+                Integer mine = jdbc.queryForObject("SELECT count(*) FROM user_branch WHERE user_id = ? AND branch_id = CAST(? AS uuid)",
+                        Integer.class, caller.id(), branchId);
+                if (mine == null || mine == 0) {
+                    throw ApiException.forbidden("branch_not_yours", "You don't work at that branch.");
+                }
+            }
+            where.append(" AND d.branch_id = CAST(? AS uuid)");
+            args.add(branchId);
+        }
         switch (effectiveScope) {
             case "mine" -> {
                 where.append(" AND d.assigned_to = ?");
@@ -78,8 +123,11 @@ public class LeadQueryService {
         args.add(safeSize);
         args.add((long) safePage * safeSize);
 
+        String order = "recent".equals(sort)
+                ? " ORDER BY cv.last_message_at DESC NULLS LAST, lr.sla_due_at NULLS LAST"
+                : " ORDER BY lr.sla_due_at NULLS LAST, cv.last_message_at DESC NULLS LAST";
         List<Map<String, Object>> rows = jdbc.query(
-                ROW_SQL + where + " ORDER BY lr.sla_due_at NULLS LAST, cv.last_message_at DESC NULLS LAST LIMIT ? OFFSET ?",
+                ROW_SQL + where + order + " LIMIT ? OFFSET ?",
                 (rs, i) -> row(rs, now), args.toArray());
         return new Page(rows, safePage, safeSize);
     }
@@ -92,10 +140,37 @@ public class LeadQueryService {
             throw ApiException.notFound();
         }
         Map<String, Object> lead = new LinkedHashMap<>(rows.get(0));
+        putReplyNumber(lead);
         lead.put("history", jdbc.queryForList(
                 "SELECT reason, note, from_user_id, to_user_id, created_by, created_at FROM assignment "
                         + "WHERE deal_id = ? ORDER BY created_at", dealId));
         return lead;
+    }
+
+    /**
+     * The WhatsApp number a reply goes out from ("Replies go from" above the composer): its label, else its phone.
+     * Null when the lead has no conversation or the tenant has no number. whatsappNumberCount lets the web app hide
+     * the line when there is only one number.
+     */
+    private void putReplyNumber(Map<String, Object> lead) {
+        lead.put("whatsappNumberCount", jdbc.queryForObject("SELECT count(*) FROM whatsapp_config", Integer.class));
+        lead.put("replyNumberLabel", null);
+        lead.put("replyNumberPhone", null);
+        UUID conversationId = (UUID) lead.get("conversationId");
+        if (conversationId == null) {
+            return;
+        }
+        String number;
+        try {
+            number = sendingNumber.forConversation(conversationId);
+        } catch (IllegalStateException noNumber) {
+            return;
+        }
+        jdbc.query("SELECT COALESCE(NULLIF(label, ''), display_phone, phone_number_id) AS label, display_phone FROM whatsapp_config "
+                + "WHERE phone_number_id = ?", rs -> {
+            lead.put("replyNumberLabel", rs.getString("label"));
+            lead.put("replyNumberPhone", rs.getString("display_phone"));
+        }, number);
     }
 
     private void requireManagerScope(UserRef caller) {
@@ -107,11 +182,20 @@ public class LeadQueryService {
     private static Map<String, Object> row(java.sql.ResultSet rs, Instant now) throws java.sql.SQLException {
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("id", rs.getObject("id", UUID.class));
+        m.put("branchId", rs.getString("branch_id"));
+        m.put("branchName", rs.getString("branch_name"));
+        m.put("entryNumber", rs.getString("entry_number"));
+        m.put("entryLabel", rs.getString("entry_label"));
+        m.put("entryPhone", rs.getString("entry_phone"));
+        m.put("numberCount", rs.getInt("number_count"));
         m.put("title", rs.getString("title"));
         m.put("stage", rs.getString("stage"));
         m.put("status", rs.getString("status"));
         m.put("channel", rs.getString("channel"));
         m.put("product", rs.getString("product"));
+        m.put("quantity", rs.getObject("quantity") == null ? null : rs.getInt("quantity"));
+        m.put("size", rs.getString("size"));
+        m.put("deliveryAddress", rs.getString("delivery_address"));
         m.put("value", rs.getBigDecimal("value"));
         m.put("notes", rs.getString("notes"));
         m.put("assignedTo", rs.getObject("assigned_to", UUID.class));

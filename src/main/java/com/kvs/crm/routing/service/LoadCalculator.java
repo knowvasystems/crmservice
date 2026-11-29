@@ -27,7 +27,16 @@ public class LoadCalculator {
         this.jdbc = jdbc;
     }
 
+    /** Every active rep, whatever their branch: for the team board and the manager's views. */
     public List<RepLoad> snapshot(Instant now) {
+        return snapshot(now, null);
+    }
+
+    /**
+     * The reps who work at the branch (user_branch), or every rep when branchId is null. A lead is only ever routed to
+     * the reps of its own branch.
+     */
+    public List<RepLoad> snapshot(Instant now, UUID branchId) {
         LocalDateTime local = now.atZone(BusinessHours.ZONE).toLocalDateTime();
         Time time = Time.valueOf(local.toLocalTime());
 
@@ -46,7 +55,9 @@ public class LoadCalculator {
                         + "(SELECT count(*) FROM deals d WHERE d.assigned_to = p.user_id AND d.status = 'open') AS active_leads, "
                         + "(SELECT count(*) FROM assignment a WHERE a.to_user_id = p.user_id AND a.reason <> 'STICKY' AND a.created_at > ?) AS new_last_hour "
                         + "FROM rep_profile p JOIN common.users u ON u.id = p.user_id "
-                        + "WHERE p.status = 'ONLINE' AND u.active AND u.role = 'REP'",
+                        + "WHERE p.status = 'ONLINE' AND u.active AND u.role = 'REP' "
+                        + "AND (CAST(? AS uuid) IS NULL OR EXISTS (SELECT 1 FROM user_branch ub "
+                        + "WHERE ub.user_id = p.user_id AND ub.branch_id = CAST(? AS uuid)))",
                 (rs, i) -> new Base(
                         rs.getObject("user_id", UUID.class),
                         rs.getInt("max_active_leads"),
@@ -55,7 +66,8 @@ public class LoadCalculator {
                         rs.getTimestamp("last_assigned_at") == null ? null : rs.getTimestamp("last_assigned_at").toInstant(),
                         rs.getInt("active_leads"),
                         rs.getInt("new_last_hour")),
-                Timestamp.from(now.minus(Duration.ofHours(1))));
+                Timestamp.from(now.minus(Duration.ofHours(1))),
+                branchId == null ? null : branchId.toString(), branchId == null ? null : branchId.toString());
 
         List<RepLoad> loads = new ArrayList<>();
         for (Base b : bases) {

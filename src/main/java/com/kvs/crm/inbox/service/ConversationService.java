@@ -15,8 +15,9 @@ public class ConversationService {
         this.conversations = conversations;
     }
 
-    /** One conversation per contact: returns the existing one or creates it. */
-    public Conversation findOrCreate(UUID contactId) {
-        return conversations.findByContactId(contactId).orElseGet(() -> conversations.save(new Conversation(contactId)));
+    /** One conversation per contact and branch: returns the existing one or creates it. */
+    public Conversation findOrCreate(UUID contactId, UUID branchId) {
+        return conversations.findByContactIdAndBranchId(contactId, branchId)
+                .orElseGet(() -> conversations.save(new Conversation(contactId, branchId)));
     }
 }

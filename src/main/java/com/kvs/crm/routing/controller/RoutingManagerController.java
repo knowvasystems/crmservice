@@ -57,6 +57,13 @@ public class RoutingManagerController {
         return ResponseEntity.ok(team.board(clock.instant()));
     }
 
+    @GetMapping("/assignees")
+    public ResponseEntity<Object> assignees(Principal principal) {
+        UserRef caller = currentUser.require(principal);
+        access.requireManager(caller);
+        return ResponseEntity.ok(team.assignees(clock.instant()));
+    }
+
     @PostMapping("/leads/{id}/assign")
     public ResponseEntity<Void> assign(@PathVariable UUID id, @RequestBody AssignRequest body, Principal principal) {
         UserRef caller = currentUser.require(principal);
