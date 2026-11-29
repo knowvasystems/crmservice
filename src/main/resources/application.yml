@@ -54,13 +54,12 @@ logging:
 
 # WhatsApp (channel package). Blank means reject: no Meta app means no webhook is accepted.
 crm:
-  whatsapp:
-    app-secret: ${WA_APP_SECRET:}
-    verify-token: ${WA_VERIFY_TOKEN:}
-  exotel:
-    # Shared secret in the Exotel URLs (?k=...). Blank refuses every Exotel request.
-    url-secret: ${EXOTEL_URL_SECRET:}
+  # Encrypts the WhatsApp and Exotel secrets saved in Settings. Base64 of 32 bytes, from the environment only. Blank means
+  # nothing can be saved or read, so webhooks and sends are refused (see docs/plans/09-channel-settings.md).
+  encryption-key: ${CRM_ENCRYPTION_KEY:}
+  # The public origin of this service (no path), for the webhook URL the Settings page shows. Example: the ngrok URL.
+  public-url: ${CRM_PUBLIC_URL:}
   whatsapp-api:
-    # Outbound sends. Set WA_ACCESS_TOKEN at run time; blank means sends are refused.
-    access-token: ${WA_ACCESS_TOKEN:}
+    # Tokens are saved per number in Settings. The base URL changes only in tests (a fake Meta server).
     graph-version: ${WA_GRAPH_VERSION:v25.0}
+    base-url: https://graph.facebook.com

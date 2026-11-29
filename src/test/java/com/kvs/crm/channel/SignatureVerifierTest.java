@@ -1,7 +1,7 @@
 package com.kvs.crm.channel;
 
+import com.kvs.crm.channel.service.ChannelSettings;
 import com.kvs.crm.channel.service.SignatureVerifier;
-import com.kvs.crm.channel.service.WhatsAppProperties;
 import org.junit.jupiter.api.Test;
 
 import javax.crypto.Mac;
@@ -10,12 +10,22 @@ import java.nio.charset.StandardCharsets;
 import java.util.HexFormat;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 class SignatureVerifierTest {
 
     private static final String SECRET = "unit-test-app-secret";
 
-    private final SignatureVerifier verifier = new SignatureVerifier(new WhatsAppProperties(SECRET, "unit-verify"));
+    /** Settings with the given values, as the service sees them after the database or the environment is read */
+    private static ChannelSettings settings(String appSecret, String verifyToken) {
+        ChannelSettings settings = mock(ChannelSettings.class);
+        when(settings.appSecret()).thenReturn(appSecret);
+        when(settings.verifyToken()).thenReturn(verifyToken);
+        return settings;
+    }
+
+    private final SignatureVerifier verifier = new SignatureVerifier(settings(SECRET, "unit-verify"));
 
     /** The signature computed here, independently of the code under test, from the exact bytes given */
     private static String sign(String secret, byte[] body) throws Exception {
@@ -55,7 +65,7 @@ class SignatureVerifierTest {
 
     @Test
     void blankAppSecretRejectsEverything() throws Exception {
-        SignatureVerifier unconfigured = new SignatureVerifier(new WhatsAppProperties("", ""));
+        SignatureVerifier unconfigured = new SignatureVerifier(settings("", ""));
         byte[] body = "{}".getBytes(StandardCharsets.UTF_8);
         // Even a well-formed header is refused: blank means not configured
         assertThat(unconfigured.isValid(body, "sha256=" + "0".repeat(64))).isFalse();
@@ -68,7 +78,7 @@ class SignatureVerifierTest {
         assertThat(verifier.verifyTokenMatches("unit-verif")).isFalse();
         assertThat(verifier.verifyTokenMatches(null)).isFalse();
 
-        SignatureVerifier unconfigured = new SignatureVerifier(new WhatsAppProperties("x", ""));
+        SignatureVerifier unconfigured = new SignatureVerifier(settings("x", ""));
         assertThat(unconfigured.verifyTokenMatches("")).isFalse(); // blank == blank must not pass
     }
 }

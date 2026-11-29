@@ -63,7 +63,8 @@ public class WhatsAppInboundJob implements JobHandler {
                     JsonNode value = change.path("value");
                     Map<String, String> names = profileNames(value);
                     for (JsonNode message : value.path("messages")) {
-                        processor.inbound(message, names.get(message.path("from").asText()));
+                        processor.inbound(message, names.get(message.path("from").asText()),
+                                value.path("metadata").path("phone_number_id").asText(null));
                     }
                     for (JsonNode status : value.path("statuses")) {
                         processor.status(status);

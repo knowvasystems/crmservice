@@ -15,6 +15,10 @@ public class UserDirectory {
         public boolean isManager() {
             return "MANAGER".equals(role) || "ADMIN".equals(role);
         }
+
+        public boolean isAdmin() {
+            return "ADMIN".equals(role);
+        }
     }
 
     private final JdbcTemplate jdbc;

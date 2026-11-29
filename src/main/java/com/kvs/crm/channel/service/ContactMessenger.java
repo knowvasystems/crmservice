@@ -6,6 +6,7 @@ import org.springframework.stereotype.Service;
 
 import java.sql.Timestamp;
 import java.time.Instant;
+import java.util.Objects;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -70,9 +71,11 @@ public class ContactMessenger {
         }
         String tenant = TenantContext.current().orElseThrow(() -> new IllegalStateException("No tenant in context"));
         String phoneNumberId = jdbc.queryForList(
-                        "SELECT external_id FROM common.channel_number WHERE provider = 'WHATSAPP' AND tenant_id = ? ORDER BY external_id",
-                        String.class, tenant)
-                .stream().findFirst()
+                        "SELECT COALESCE((SELECT c.phone_number_id FROM conversations c WHERE c.contact_id = ?), "
+                                + "(SELECT n.external_id FROM common.channel_number n "
+                                + "WHERE n.provider = 'WHATSAPP' AND n.tenant_id = ? ORDER BY n.external_id LIMIT 1))",
+                        String.class, contactId, tenant)
+                .stream().filter(Objects::nonNull).findFirst()
                 .orElseThrow(() -> new IllegalStateException("No WhatsApp number is set up for this tenant"));
         return new Target(phoneNumberId, to);
     }

@@ -71,7 +71,7 @@ public class WhatsAppInboundProcessor {
     }
 
     @Transactional
-    public void inbound(JsonNode message, String profileName) {
+    public void inbound(JsonNode message, String profileName, String phoneNumberId) {
         String messageId = field(message, "id");
         String from = field(message, "from");
         String fromUserId = field(message, "from_user_id");
@@ -107,6 +107,9 @@ public class WhatsAppInboundProcessor {
         conversation.setLastMessageText(content.summary());
         conversation.setLastMessageAt(now);
         conversation.setLastInboundAt(now);
+        if (phoneNumberId != null) {
+            conversation.setPhoneNumberId(phoneNumberId);
+        }
         if (conversation.getFirstInboundAt() == null) {
             conversation.setFirstInboundAt(now);
         }

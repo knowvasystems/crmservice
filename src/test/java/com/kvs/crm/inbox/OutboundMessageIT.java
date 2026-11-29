@@ -22,6 +22,7 @@ import static com.kvs.crm.routing.RoutingFixtures.*;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -103,4 +104,17 @@ class OutboundMessageIT {
     private static <T> T TENANT_CALL(java.util.function.Supplier<T> call) {
         return com.kvs.core.tenancy.TenantContext.callAs(TENANT, call);
     }
+
+    @Test
+    void repliesGoOutFromTheNumberTheCustomerWroteTo() {
+        jdbc.update("INSERT INTO common.channel_number (provider, external_id, tenant_id, label) "
+                + "VALUES ('WHATSAPP', '1000000000000001', ?, 'older') ON CONFLICT DO NOTHING", TENANT);
+        jdbc.update("UPDATE " + SCHEMA + ".conversations SET phone_number_id = '1472233762638906' WHERE id = ?", conversation);
+
+        TENANT_CALL(() -> outbound.sendText(conversation, new Caller(RAVI, "REP"), "From the right number"));
+
+        verify(whatsapp).sendText(eq("1472233762638906"), anyString(), anyString());
+        jdbc.update("DELETE FROM common.channel_number WHERE provider = 'WHATSAPP' AND external_id = '1000000000000001'");
+    }
+
 }

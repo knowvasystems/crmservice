@@ -194,4 +194,17 @@ class WhatsAppInboundIT {
                 intake.store("WHATSAPP", "not json".getBytes(java.nio.charset.StandardCharsets.UTF_8), WhatsAppInboundJob.TYPE)))
                 .isInstanceOf(IllegalArgumentException.class);
     }
+
+    @Test
+    void theConversationKeepsTheNumberTheCustomerLastWroteTo() throws Exception {
+        runJob(store(message("wamid.N1", "919900000222", "Meena Test", "Hi")));
+        assertThat(jdbc.queryForObject("SELECT c.phone_number_id FROM " + SCHEMA + ".conversations c JOIN " + SCHEMA
+                + ".contacts ct ON ct.id = c.contact_id WHERE ct.phone_normalized LIKE '%9900000222'", String.class)).isEqualTo("1234567890");
+
+        // The same customer writes to the other business number: replies now go out from that one
+        runJob(store(message("wamid.N2", "919900000222", "Meena Test", "Hello again").replace("1234567890", "1472233762638906")));
+        assertThat(jdbc.queryForObject("SELECT c.phone_number_id FROM " + SCHEMA + ".conversations c JOIN " + SCHEMA
+                + ".contacts ct ON ct.id = c.contact_id WHERE ct.phone_normalized LIKE '%9900000222'", String.class)).isEqualTo("1472233762638906");
+    }
+
 }

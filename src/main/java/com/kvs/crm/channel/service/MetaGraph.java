@@ -1,0 +1,112 @@
+package com.kvs.crm.channel.service;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.springframework.http.MediaType;
+import org.springframework.http.client.SimpleClientHttpRequestFactory;
+import org.springframework.stereotype.Component;
+import org.springframework.web.client.ResourceAccessException;
+import org.springframework.web.client.RestClient;
+import org.springframework.web.client.RestClientResponseException;
+
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
+import java.util.function.Supplier;
+
+/**
+ * The Meta Graph calls the number settings need: check a number, list the numbers of a WhatsApp Business Account,
+ * register a number with its PIN, subscribe the account to our app, and read the subscriptions. A failure becomes a
+ * MetaCallException that names the step.
+ */
+@Component
+public class MetaGraph {
+
+    public record NumberInfo(String displayPhone, String verifiedName) {
+    }
+
+    private final RestClient rest;
+    private final ObjectMapper json;
+    private final String version;
+
+    public MetaGraph(WhatsAppApiProperties props, ObjectMapper json) {
+        SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
+        factory.setConnectTimeout(5000);
+        factory.setReadTimeout(10000);
+        this.rest = RestClient.builder().baseUrl(props.baseUrl()).requestFactory(factory).build();
+        this.json = json;
+        this.version = props.graphVersion();
+    }
+
+    public NumberInfo number(String step, String token, String phoneNumberId) {
+        JsonNode body = get(step, token, "/{v}/{id}?fields=display_phone_number,verified_name", version, phoneNumberId);
+        return new NumberInfo(body.path("display_phone_number").asText(""), body.path("verified_name").asText(""));
+    }
+
+    public Set<String> wabaNumberIds(String step, String token, String wabaId) {
+        JsonNode body = get(step, token, "/{v}/{waba}/phone_numbers?fields=id&limit=100", version, wabaId);
+        Set<String> ids = new HashSet<>();
+        body.path("data").forEach(n -> ids.add(n.path("id").asText()));
+        return ids;
+    }
+
+    public void register(String step, String token, String phoneNumberId, String pin) {
+        post(step, token, Map.of("messaging_product", "whatsapp", "pin", pin), "/{v}/{id}/register", version, phoneNumberId);
+    }
+
+    public void subscribe(String step, String token, String wabaId) {
+        post(step, token, Map.of(), "/{v}/{waba}/subscribed_apps", version, wabaId);
+    }
+
+    public Set<String> subscribedAppIds(String step, String token, String wabaId) {
+        JsonNode body = get(step, token, "/{v}/{waba}/subscribed_apps", version, wabaId);
+        Set<String> ids = new HashSet<>();
+        body.path("data").forEach(n -> ids.add(n.path("whatsapp_business_api_data").path("id").asText()));
+        return ids;
+    }
+
+    private JsonNode get(String step, String token, String uri, Object... vars) {
+        return call(step, () -> rest.get().uri(uri, vars)
+                .header("Authorization", "Bearer " + token)
+                .retrieve()
+                .body(JsonNode.class));
+    }
+
+    private JsonNode post(String step, String token, Map<String, Object> body, String uri, Object... vars) {
+        return call(step, () -> rest.post().uri(uri, vars)
+                .header("Authorization", "Bearer " + token)
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(body)
+                .retrieve()
+                .body(JsonNode.class));
+    }
+
+    private JsonNode call(String step, Supplier<JsonNode> request) {
+        try {
+            JsonNode body = request.get();
+            return body == null ? json.createObjectNode() : body;
+        } catch (RestClientResponseException e) {
+            throw new MetaCallException(parse(step, e.getResponseBodyAsString()));
+        } catch (ResourceAccessException e) {
+            throw new MetaCallException(new MetaError(step, null, null, null, "Could not reach Meta. Try again in a minute."));
+        }
+    }
+
+    /** Meta's error object is {"error": {message, code, error_subcode, fbtrace_id}}. */
+    MetaError parse(String step, String body) {
+        try {
+            JsonNode err = json.readTree(body == null ? "" : body).path("error");
+            return new MetaError(step,
+                    intOrNull(err.path("code")),
+                    intOrNull(err.path("error_subcode")),
+                    err.path("fbtrace_id").isTextual() ? err.path("fbtrace_id").asText() : null,
+                    err.path("message").asText("Meta did not give a reason."));
+        } catch (Exception e) {
+            return new MetaError(step, null, null, null, "Meta returned an answer this service does not understand.");
+        }
+    }
+
+    private static Integer intOrNull(JsonNode node) {
+        return node.isNumber() ? node.asInt() : null;
+    }
+}

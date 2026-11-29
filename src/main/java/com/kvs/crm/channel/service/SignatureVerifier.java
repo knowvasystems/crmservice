@@ -15,14 +15,14 @@ public class SignatureVerifier {
 
     private static final String PREFIX = "sha256=";
 
-    private final WhatsAppProperties properties;
+    private final ChannelSettings settings;
 
-    public SignatureVerifier(WhatsAppProperties properties) {
-        this.properties = properties;
+    public SignatureVerifier(ChannelSettings settings) {
+        this.settings = settings;
     }
 
     public boolean isValid(byte[] rawBody, String header) {
-        String secret = properties.appSecret();
+        String secret = settings.appSecret();
         if (secret.isBlank() || header == null || !header.startsWith(PREFIX) || rawBody == null) {
             return false;
         }
@@ -38,7 +38,7 @@ public class SignatureVerifier {
 
     /** Constant-time check of the hub.verify_token. A blank configured token never matches. */
     public boolean verifyTokenMatches(String given) {
-        String expected = properties.verifyToken();
+        String expected = settings.verifyToken();
         if (expected.isBlank() || given == null) {
             return false;
         }

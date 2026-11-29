@@ -48,6 +48,10 @@ public class Conversation extends TenantOwnedEntity {
     @Column(name = "last_reply_at")
     private Instant lastReplyAt;
 
+    /** The WhatsApp business number the customer last wrote to. Replies go out from it. */
+    @Column(name = "phone_number_id")
+    private String phoneNumberId;
+
     @Column(name = "closed_at")
     private Instant closedAt;
 

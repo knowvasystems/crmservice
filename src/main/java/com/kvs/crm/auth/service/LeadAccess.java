@@ -36,4 +36,10 @@ public class LeadAccess {
             throw ApiException.forbidden("managers_only", "Only a manager can do this");
         }
     }
+
+    public void requireAdmin(UserRef caller) {
+        if (!caller.isAdmin()) {
+            throw ApiException.forbidden("admins_only", "Only an admin can change channel settings");
+        }
+    }
 }

@@ -1,24 +1,22 @@
 package com.kvs.crm.exotel;
 
+import com.kvs.crm.channel.service.ChannelSettings;
 import org.springframework.stereotype.Component;
 
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-
-/** Checks the shared secret that Exotel sends back in the ?k= parameter of each URL. Constant-time compare. */
+/**
+ * Checks the shared secret that Exotel sends back in the ?k= parameter of each URL. The secret is saved in Settings, and
+ * the one from before the last rotation is accepted for 24 hours. Constant-time compare. Blank refuses everything.
+ */
 @Component
 public class ExotelGuard {
 
-    private final byte[] secret;
+    private final ChannelSettings settings;
 
-    public ExotelGuard(ExotelProperties props) {
-        this.secret = props.urlSecret().getBytes(StandardCharsets.UTF_8);
+    public ExotelGuard(ChannelSettings settings) {
+        this.settings = settings;
     }
 
     public boolean allowed(String presented) {
-        if (secret.length == 0 || presented == null) {
-            return false;
-        }
-        return MessageDigest.isEqual(secret, presented.getBytes(StandardCharsets.UTF_8));
+        return settings.acceptsExotelSecret(presented);
     }
 }

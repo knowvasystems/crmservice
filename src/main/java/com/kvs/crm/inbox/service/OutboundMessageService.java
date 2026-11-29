@@ -12,6 +12,7 @@ import java.sql.Timestamp;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Objects;
 import java.util.List;
 import java.util.UUID;
 
@@ -87,9 +88,11 @@ public class OutboundMessageService {
             throw new IllegalStateException("The contact has no phone number");
         }
         String phoneNumberId = jdbc.queryForList(
-                        "SELECT external_id FROM common.channel_number WHERE provider = 'WHATSAPP' AND tenant_id = ? ORDER BY external_id",
-                        String.class, tenant())
-                .stream().findFirst()
+                        "SELECT COALESCE(c.phone_number_id, (SELECT n.external_id FROM common.channel_number n "
+                                + "WHERE n.provider = 'WHATSAPP' AND n.tenant_id = ? ORDER BY n.external_id LIMIT 1)) "
+                                + "FROM conversations c WHERE c.id = ?",
+                        String.class, tenant(), conversationId)
+                .stream().filter(Objects::nonNull).findFirst()
                 .orElseThrow(() -> new IllegalStateException("No WhatsApp number is set up for this tenant"));
 
         String metaMessageId = whatsapp.sendText(phoneNumberId, to, body);

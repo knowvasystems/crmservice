@@ -14,12 +14,8 @@ kvs:
       enabled: false
 
 crm:
-  whatsapp:
-    # test-only values, used only by the test profile
-    app-secret: test-app-secret
-    verify-token: test-verify-token
-  exotel:
-    url-secret: test-exotel-secret
+  # test-only key, used only by the test profile
+  encryption-key: Y3JtLXRlc3Qtb25seS1lbmNyeXB0aW9uLWtleS0wMDE=
   # Tests drive the routing tick, the bot timeouts and the outbound calls themselves
   routing:
     scheduler-enabled: false

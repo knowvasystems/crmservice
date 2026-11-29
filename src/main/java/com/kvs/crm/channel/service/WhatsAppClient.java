@@ -2,6 +2,7 @@ package com.kvs.crm.channel.service;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import org.springframework.http.MediaType;
+import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestClient;
 
@@ -13,11 +14,16 @@ import java.util.Map;
 public class WhatsAppClient {
 
     private final WhatsAppApiProperties props;
+    private final ChannelSettings settings;
     private final RestClient rest;
 
-    public WhatsAppClient(WhatsAppApiProperties props) {
+    public WhatsAppClient(WhatsAppApiProperties props, ChannelSettings settings) {
         this.props = props;
-        this.rest = RestClient.builder().baseUrl("https://graph.facebook.com").build();
+        this.settings = settings;
+        SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
+        factory.setConnectTimeout(5000);
+        factory.setReadTimeout(10000);
+        this.rest = RestClient.builder().baseUrl(props.baseUrl()).requestFactory(factory).build();
     }
 
     /** Reply buttons (at most 3). Each button is {id, title}; the id comes back as the customer's reply. */
@@ -74,12 +80,13 @@ public class WhatsAppClient {
     }
 
     private String send(String phoneNumberId, Map<String, Object> payload) {
-        if (props.accessToken().isBlank()) {
-            throw new IllegalStateException("WhatsApp access token is not configured (WA_ACCESS_TOKEN)");
+        String accessToken = settings.accessToken(phoneNumberId);
+        if (accessToken.isBlank()) {
+            throw new IllegalStateException("No saved access token for WhatsApp number " + phoneNumberId + ". Connect the number in Settings.");
         }
         JsonNode response = rest.post()
                 .uri("/{version}/{phoneNumberId}/messages", props.graphVersion(), phoneNumberId)
-                .header("Authorization", "Bearer " + props.accessToken())
+                .header("Authorization", "Bearer " + accessToken)
                 .contentType(MediaType.APPLICATION_JSON)
                 .body(payload)
                 .retrieve()
