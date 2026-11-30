@@ -183,8 +183,20 @@ class RoutingTickIT {
             return null;
         })).isInstanceOf(IllegalArgumentException.class);
 
-        TenantContext.runAs(TENANT, () -> presence.heartbeat(KIRAN, NOW));
+        TenantContext.runAs(TENANT, () -> presence.heartbeat(KIRAN, true, NOW));
         assertThat(jdbc.queryForObject("SELECT last_seen_at FROM " + SCHEMA + ".rep_profile WHERE user_id = ?", Timestamp.class, KIRAN).toInstant())
                 .isEqualTo(NOW);
+    }
+
+    @Test
+    void activityBringsAnOfflineRepOnlineAndInactivityDoesNot() {
+        TenantContext.runAs(TENANT, () -> presence.setStatus(KIRAN, "OFFLINE", NOW));
+        TenantContext.runAs(TENANT, () -> presence.heartbeat(KIRAN, false, NOW));
+        assertThat(jdbc.queryForObject("SELECT status FROM " + SCHEMA + ".rep_profile WHERE user_id = ?", String.class, KIRAN))
+                .isEqualTo("OFFLINE");
+
+        TenantContext.runAs(TENANT, () -> presence.heartbeat(KIRAN, true, NOW));
+        assertThat(jdbc.queryForObject("SELECT status FROM " + SCHEMA + ".rep_profile WHERE user_id = ?", String.class, KIRAN))
+                .isEqualTo("ONLINE");
     }
 }

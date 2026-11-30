@@ -69,6 +69,8 @@ logging:
   level:
     root: info
     com.kvs.crm: debug
+    # Logs each request and its response, with the traceId and spanId, as School ERP's services do
+    com.kvs.core.logging.RequestAndRepositoryLoggingAspect: debug
 
 # WhatsApp (channel package). Blank means reject: no Meta app means no webhook is accepted.
 crm:

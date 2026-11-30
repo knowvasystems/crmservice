@@ -41,9 +41,26 @@ public class PresenceService {
         }
     }
 
-    public void heartbeat(UUID userId, Instant now) {
+    /**
+     * The browser's heartbeat. It counts only when the rep was active in the browser (active = true): then the rep
+     * is ONLINE, so an OFFLINE rep comes back online by using the app and the queue drains. Without activity the
+     * heartbeat changes nothing, and RoutingTick sets the rep OFFLINE after PRESENCE_TIMEOUT. BREAK and LEAVE stay as set.
+     */
+    public void heartbeat(UUID userId, boolean active, Instant now) {
+        if (!active) {
+            return;
+        }
+        int wentOnline = jdbc.update(
+                "UPDATE rep_profile SET status = 'ONLINE', status_changed_at = ?, last_seen_at = ? "
+                        + "WHERE user_id = ? AND status = 'OFFLINE'",
+                Timestamp.from(now), Timestamp.from(now), userId);
+        if (wentOnline > 0) {
+            drain.drain(now);
+            return;
+        }
         jdbc.update("UPDATE rep_profile SET last_seen_at = ? WHERE user_id = ?", Timestamp.from(now), userId);
     }
+
     /** The rep's own status, shift, load and capacity. A user with no rep profile gets empty fields. */
     public java.util.Map<String, Object> me(UUID userId, Instant now) {
         java.util.List<java.util.Map<String, Object>> rows = jdbc.queryForList(

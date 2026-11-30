@@ -47,13 +47,18 @@ public class PresenceController {
         }
     }
 
+    /** The browser's heartbeat: active = the rep used the app in the last few minutes. Missing body counts as active. */
+    public record HeartbeatRequest(Boolean active) {
+    }
+
     @PostMapping("/heartbeat")
-    public ResponseEntity<Void> heartbeat(Principal principal) {
+    public ResponseEntity<Void> heartbeat(@RequestBody(required = false) HeartbeatRequest request, Principal principal) {
         var caller = users.byEmail(principal == null ? null : principal.getName());
         if (caller.isEmpty()) {
             return ResponseEntity.status(403).build();
         }
-        presence.heartbeat(caller.get().id(), clock.instant());
+        boolean active = request == null || request.active() == null || request.active();
+        presence.heartbeat(caller.get().id(), active, clock.instant());
         return ResponseEntity.noContent().build();
     }
     @GetMapping
