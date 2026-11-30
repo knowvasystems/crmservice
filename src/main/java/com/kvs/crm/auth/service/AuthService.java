@@ -35,14 +35,16 @@ public class AuthService {
     }
 
     private record Account(UUID id, String name, String email, String role, String tenantId, String passwordHash, boolean active,
-                           boolean hasPhoto, boolean mustChange, Instant tempExpires, int tokenVersion, String theme) {
+                           boolean hasPhoto, boolean mustChange, Instant tempExpires, int tokenVersion, String theme,
+                           String tenantName) {
     }
 
     /** The web app's themes (docs/plans/13-themes.md). "system" follows the device. */
     public static final Set<String> THEMES = Set.of("system", "indigo", "teal", "cosmic-light");
 
     private static final String COLUMNS = "id, name, email, role, tenant_id, password_hash, active, photo_key IS NOT NULL AS has_photo, "
-            + "must_change_password, temp_password_expires_at, token_version, theme";
+            + "must_change_password, temp_password_expires_at, token_version, theme, "
+            + "(SELECT t.display_name FROM common.tenant_schemas t WHERE t.tenant_id = users.tenant_id) AS tenant_name";
 
     private final JdbcTemplate jdbc;
     private final JwtTokenService tokens;
@@ -59,12 +61,13 @@ public class AuthService {
         this.clock = clock;
     }
 
+    /** Signs in with an email or a phone number (the sign-in name, sent as `email` for compatibility) and the password */
     public Session login(String email, String password) {
         String key = email == null ? "" : email.trim().toLowerCase();
         if (limiter.isLocked(key, clock.instant())) {
             throw new ApiException(HttpStatus.TOO_MANY_REQUESTS, "too_many_attempts", "Too many failed sign-ins. Try again in 15 minutes.");
         }
-        Account account = accountByEmail(key);
+        Account account = accountByIdentifier(key);
         boolean ok;
         if (account == null) {
             encoder.matches(password == null ? "" : password, dummyHash);
@@ -130,7 +133,26 @@ public class AuthService {
                 "tenantId", account.tenantId(),
                 "photo", account.hasPhoto(),
                 "mustChangePassword", account.mustChange(),
-                "theme", account.theme());
+                "theme", account.theme(),
+                "tenantName", account.tenantName() == null ? "" : account.tenantName());
+    }
+
+    /**
+     * The sign-in name: an email (it has an @), or a phone number. A phone matches on its digits, compared by the last 10,
+     * so "+91 99000 00091", "9900000091" and "919900000091" all match. A phone shared by two accounts matches neither.
+     */
+    private Account accountByIdentifier(String identifier) {
+        if (identifier.contains("@")) {
+            return accountByEmail(identifier);
+        }
+        String digits = identifier.replaceAll("\\D", "");
+        if (digits.length() < 10) {
+            return null;
+        }
+        List<Account> rows = jdbc.query("SELECT " + COLUMNS + " FROM common.users "
+                        + "WHERE phone_e164 IS NOT NULL AND RIGHT(regexp_replace(phone_e164, '[^0-9]', '', 'g'), 10) = ? LIMIT 2",
+                (rs, i) -> readAccount(rs), digits.substring(digits.length() - 10));
+        return rows.size() == 1 ? rows.get(0) : null;
     }
 
     private Account accountByEmail(String lowerEmail) {
@@ -159,6 +181,7 @@ public class AuthService {
                 rs.getBoolean("must_change_password"),
                 expires == null ? null : expires.toInstant(),
                 rs.getInt("token_version"),
-                rs.getString("theme"));
+                rs.getString("theme"),
+                rs.getString("tenant_name"));
     }
 }

@@ -35,6 +35,13 @@ class AuthIT {
     }
 
     @Test
+    void theSessionCarriesTheTenantsDisplayName() {
+        var session = auth.login("manager@acme.example.test", DEV_PASSWORD);
+
+        assertThat(session.user()).containsEntry("tenantName", "Raghavan Naturopathy");
+    }
+
+    @Test
     void wrongPasswordAndUnknownEmailGiveTheSameAnswer() {
         assertThatThrownBy(() -> auth.login("manager@acme.example.test", "wrong"))
                 .isInstanceOf(ApiException.class).extracting("code").isEqualTo("invalid_credentials");

@@ -136,6 +136,23 @@ public class UserAdminService {
         writeBranches(caller, userId, branchIds);
     }
 
+    /**
+     * Changes a rep's or manager's name and phone (the same people as reset and deactivate; see requireMayManage). The email
+     * is the sign-in name and is not changed here. A blank phone clears it.
+     */
+    @Transactional
+    public void updateDetails(UserRef caller, UUID userId, String name, String phone) {
+        access.requireManager(caller);
+        requireMayManage(caller, userId);
+        requireText(name, "name_required", "Name is required");
+        try {
+            jdbc.update("UPDATE common.users SET name = ?, phone_e164 = ? WHERE id = ?", name.trim(), blankToNull(phone), userId);
+        } catch (DuplicateKeyException e) {
+            throw ApiException.conflict("duplicate_phone", "Another user already has this phone number");
+        }
+        audit(tenant(), caller.id(), userId, "DETAILS_CHANGED");
+    }
+
     /** As setBranches, without the check on the user: a user being added has no branch yet. */
     private void writeBranches(UserRef caller, UUID userId, List<UUID> branchIds) {
         Set<UUID> allowed = branchesOf(caller);

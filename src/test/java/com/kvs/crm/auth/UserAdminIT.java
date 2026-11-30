@@ -58,6 +58,19 @@ class UserAdminIT {
         return TenantContext.callAs(TENANT, () -> users.addUser(caller, "New User", email, null, role, 20, 5, "1.00", branches));
     }
 
+    @org.junit.jupiter.api.Test
+    void aManagerChangesARepsNameAndPhoneButNotAnAdmin() {
+        NewUser rep = addUser(MANAGER_USER, "new-details-1@acme.example.test", "REP", null);
+        TenantContext.runAs(TENANT, () -> users.updateDetails(MANAGER_USER, rep.userId(), "Renamed Rep", "+91 98700 00701"));
+
+        assertThat(jdbc.queryForObject("SELECT name FROM common.users WHERE id = ?", String.class, rep.userId())).isEqualTo("Renamed Rep");
+        assertThat(jdbc.queryForObject("SELECT phone_e164 FROM common.users WHERE id = ?", String.class, rep.userId())).isEqualTo("+91 98700 00701");
+
+        UserRef admin = adminUser(jdbc);
+        assertThatThrownBy(() -> TenantContext.runAs(TENANT, () -> users.updateDetails(MANAGER_USER, admin.id(), "Nope", null)))
+                .isInstanceOf(ApiException.class);
+    }
+
     private String resetAs(UserRef caller, UUID target) {
         return TenantContext.callAs(TENANT, () -> users.resetPassword(caller, target));
     }

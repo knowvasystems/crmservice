@@ -61,6 +61,17 @@ public class UserAdminController {
         return ResponseEntity.ok(Map.of("temporaryPassword", users.resetPassword(caller, userId)));
     }
 
+    public record DetailsRequest(String name, String phone) {
+    }
+
+    /** A rep's or manager's name and phone. The email is the sign-in name and stays as it is. */
+    @PutMapping("/api/v1/users/{userId}")
+    public ResponseEntity<Void> updateDetails(@PathVariable UUID userId, @RequestBody DetailsRequest body, Principal principal) {
+        UserRef caller = currentUser.require(principal);
+        users.updateDetails(caller, userId, body.name(), body.phone());
+        return ResponseEntity.noContent().build();
+    }
+
     @PutMapping("/api/v1/users/{userId}/active")
     public ResponseEntity<Void> setActive(@PathVariable UUID userId, @RequestBody ActiveRequest body, Principal principal) {
         UserRef caller = currentUser.require(principal);

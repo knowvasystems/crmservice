@@ -52,7 +52,7 @@ public class RepSettingsService {
     public Map<String, Object> settings(UserRef caller, UUID userId) {
         access.requireManager(caller);
         List<Map<String, Object>> profile = jdbc.queryForList(
-                "SELECT u.name, p.status, p.max_active_leads, p.max_new_per_hour, p.weight "
+                "SELECT u.name, u.phone_e164 AS phone, p.status, p.max_active_leads, p.max_new_per_hour, p.weight "
                         + "FROM rep_profile p JOIN common.users u ON u.id = p.user_id WHERE p.user_id = ?", userId);
         if (profile.isEmpty()) {
             throw ApiException.notFound();
@@ -61,6 +61,7 @@ public class RepSettingsService {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("userId", userId);
         out.put("name", row.get("name"));
+        out.put("phone", row.get("phone"));
         out.put("status", row.get("status"));
         out.put("maxActiveLeads", row.get("max_active_leads"));
         out.put("maxNewPerHour", row.get("max_new_per_hour"));
