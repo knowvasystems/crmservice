@@ -41,6 +41,14 @@ management:
     health:
       probes:
         enabled: true
+  # Same as School ERP's services: every request gets a trace and span, and W3C/B3 headers are read and written
+  tracing:
+    enabled: true
+    sampling:
+      probability: 1.0
+    propagation:
+      consume: [w3c, b3]
+      produce: [w3c, b3]
 
 kvs:
   # Uploaded files (profile photos). Local folder by default; in Docker it is the file_vault volume.
