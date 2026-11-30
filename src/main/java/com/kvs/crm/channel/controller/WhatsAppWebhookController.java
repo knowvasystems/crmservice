@@ -9,6 +9,7 @@ import com.kvs.crm.channel.job.WhatsAppInboundJob;
 import com.kvs.crm.channel.repo.ChannelNumberRepository;
 import com.kvs.crm.channel.service.SignatureVerifier;
 import com.kvs.crm.channel.service.WebhookIntake;
+import com.kvs.crm.inbox.service.WhatsAppCallService;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
@@ -40,13 +41,15 @@ public class WhatsAppWebhookController {
     private final ChannelNumberRepository numbers;
     private final WebhookIntake intake;
     private final ObjectMapper json;
+    private final WhatsAppCallService calls;
 
     public WhatsAppWebhookController(SignatureVerifier signatures, ChannelNumberRepository numbers,
-                                     WebhookIntake intake, ObjectMapper json) {
+                                     WebhookIntake intake, ObjectMapper json, WhatsAppCallService calls) {
         this.signatures = signatures;
         this.numbers = numbers;
         this.intake = intake;
         this.json = json;
+        this.calls = calls;
     }
 
     @GetMapping(produces = MediaType.TEXT_PLAIN_VALUE)
@@ -73,8 +76,38 @@ public class WhatsAppWebhookController {
         }
         for (String tenantId : tenantsFor(root)) {
             TenantContext.runAs(tenantId, () -> intake.store(PROVIDER, rawBody, WhatsAppInboundJob.TYPE));
+            TenantContext.runAs(tenantId, () -> ringNow(root));
         }
         return ResponseEntity.ok().build();
+    }
+
+    /**
+     * Rings at once for a call (value.calls[]): a call can't wait for the job worker. A failure is logged only; the stored
+     * event is applied again by the job. Only this tenant's numbers are taken, as in the job.
+     */
+    private void ringNow(JsonNode root) {
+        String tenant = TenantContext.current().orElse(null);
+        for (JsonNode entry : root.path("entry")) {
+            for (JsonNode change : entry.path("changes")) {
+                JsonNode value = change.path("value");
+                String phoneNumberId = value.path("metadata").path("phone_number_id").asText(null);
+                if (phoneNumberId == null || !value.path("calls").isArray()) {
+                    continue;
+                }
+                boolean ours = numbers.findById(new ChannelNumberId(PROVIDER, phoneNumberId))
+                        .map(n -> n.getTenantId().equals(tenant)).orElse(false);
+                if (!ours) {
+                    continue;
+                }
+                for (JsonNode call : value.path("calls")) {
+                    try {
+                        calls.onWebhook(call, value, phoneNumberId);
+                    } catch (RuntimeException e) {
+                        log.warn("WhatsApp call event not applied at once, the job will retry: {}", e.getMessage());
+                    }
+                }
+            }
+        }
     }
 
     /** The tenants that own the phone_number_ids in this event. An event for a number we do not own is logged and dropped. */

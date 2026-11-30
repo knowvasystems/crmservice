@@ -144,6 +144,9 @@ public class LeadQueryService {
         lead.put("history", jdbc.queryForList(
                 "SELECT reason, note, from_user_id, to_user_id, created_by, created_at FROM assignment "
                         + "WHERE deal_id = ? ORDER BY created_at", dealId));
+        // WhatsApp voice calls (plan 11), shown as lines in the conversation
+        lead.put("calls", jdbc.queryForList("SELECT w.id, w.direction, w.status, w.created_at, w.duration_sec, u.name AS answered_by_name "
+                + "FROM whatsapp_call w LEFT JOIN common.users u ON u.id = w.answered_by WHERE w.deal_id = ? ORDER BY w.created_at", dealId));
         return lead;
     }
 

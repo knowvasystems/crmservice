@@ -65,6 +65,32 @@ public class MetaGraph {
         return ids;
     }
 
+    // ===== WhatsApp voice calls (plan 11). POST /{phone-number-id}/calls with an action. =====
+
+    /** pre_accept or accept: our SDP answer to the customer's offer. Both must carry the same answer. */
+    public void answerCall(String step, String token, String phoneNumberId, String callId, String action, String sdpAnswer) {
+        post(step, token, Map.of("messaging_product", "whatsapp", "call_id", callId, "action", action,
+                "session", Map.of("sdp_type", "answer", "sdp", sdpAnswer)), "/{v}/{id}/calls", version, phoneNumberId);
+    }
+
+    /** reject (a ringing call) or terminate (a call in progress; Meta needs it even after the audio stops, for billing) */
+    public void endCall(String step, String token, String phoneNumberId, String callId, String action) {
+        post(step, token, Map.of("messaging_product", "whatsapp", "call_id", callId, "action", action),
+                "/{v}/{id}/calls", version, phoneNumberId);
+    }
+
+    /** The number's calling settings: {"calling": {"status": "ENABLED" | "DISABLED", ...}} or nothing when never set */
+    public JsonNode callSettings(String step, String token, String phoneNumberId) {
+        return get(step, token, "/{v}/{id}/settings", version, phoneNumberId);
+    }
+
+    /** Turns calling on or off. On also allows calling back anyone who called us (Meta's 7-day callback permission). */
+    public void setCalling(String step, String token, String phoneNumberId, boolean on) {
+        String status = on ? "ENABLED" : "DISABLED";
+        post(step, token, Map.of("calling", Map.of("status", status, "callback_permission_status", status)),
+                "/{v}/{id}/settings", version, phoneNumberId);
+    }
+
     private JsonNode get(String step, String token, String uri, Object... vars) {
         return call(step, () -> rest.get().uri(uri, vars)
                 .header("Authorization", "Bearer " + token)

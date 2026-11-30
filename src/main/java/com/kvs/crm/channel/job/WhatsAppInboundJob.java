@@ -34,12 +34,15 @@ public class WhatsAppInboundJob implements JobHandler {
     private final JdbcTemplate jdbc;
 
     public WhatsAppInboundJob(WebhookEventRepository events, WhatsAppInboundProcessor processor, ObjectMapper json,
-                              JdbcTemplate jdbc) {
+                              JdbcTemplate jdbc, com.kvs.crm.inbox.service.WhatsAppCallService calls) {
         this.events = events;
         this.processor = processor;
         this.json = json;
         this.jdbc = jdbc;
+        this.calls = calls;
     }
+
+    private final com.kvs.crm.inbox.service.WhatsAppCallService calls;
 
     @Override
     public String type() {
@@ -75,6 +78,9 @@ public class WhatsAppInboundJob implements JobHandler {
                     Map<String, String> names = profileNames(value);
                     for (JsonNode message : value.path("messages")) {
                         processor.inbound(message, names.get(message.path("from").asText()), phoneNumberId);
+                    }
+                    for (JsonNode call : value.path("calls")) {
+                        calls.onWebhook(call, value, phoneNumberId);
                     }
                     for (JsonNode status : value.path("statuses")) {
                         processor.status(status);

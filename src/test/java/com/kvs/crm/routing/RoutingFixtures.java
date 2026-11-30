@@ -30,6 +30,7 @@ public final class RoutingFixtures {
     public static void cleanLeads(JdbcTemplate jdbc) {
         jdbc.execute("DELETE FROM " + SCHEMA + ".alert");
         jdbc.execute("DELETE FROM " + SCHEMA + ".call_log");
+        jdbc.execute("DELETE FROM " + SCHEMA + ".whatsapp_call");
         jdbc.execute("DELETE FROM " + SCHEMA + ".task");
         jdbc.execute("DELETE FROM " + SCHEMA + ".bot_session");
         jdbc.execute("DELETE FROM " + SCHEMA + ".appointment_event");
