@@ -79,6 +79,22 @@ public class MetaGraph {
                 "/{v}/{id}/calls", version, phoneNumberId);
     }
 
+    /** Calls the customer (plan 11, Phase 2): our SDP offer; Meta's connect webhook brings the answer. Returns the call id. */
+    public String startCall(String step, String token, String phoneNumberId, String to, String sdpOffer) {
+        JsonNode body = post(step, token, Map.of("messaging_product", "whatsapp", "to", to, "action", "connect",
+                "session", Map.of("sdp_type", "offer", "sdp", sdpOffer)), "/{v}/{id}/calls", version, phoneNumberId);
+        String id = body.path("calls").path(0).path("id").asText(null);
+        if (id == null || id.isBlank()) {
+            throw new MetaCallException(new MetaError(step, null, null, null, "WhatsApp did not return a call id."));
+        }
+        return id;
+    }
+
+    /** Whether we may call this customer, or ask to: {permission: {status}, actions: [{action_name, can_perform_action}]} */
+    public JsonNode callPermission(String step, String token, String phoneNumberId, String userWaId) {
+        return get(step, token, "/{v}/{id}/call_permissions?user_wa_id={wa}", version, phoneNumberId, userWaId);
+    }
+
     /** The number's calling settings: {"calling": {"status": "ENABLED" | "DISABLED", ...}} or nothing when never set */
     public JsonNode callSettings(String step, String token, String phoneNumberId) {
         return get(step, token, "/{v}/{id}/settings", version, phoneNumberId);

@@ -33,6 +33,9 @@ public class CallController {
     public record CallingBody(boolean enabled) {
     }
 
+    public record StartBody(java.util.UUID dealId, String sdp) {
+    }
+
     private final WhatsAppCallService calls;
     private final CurrentUser currentUser;
     private final LeadAccess access;
@@ -55,6 +58,26 @@ public class CallController {
     @PostMapping("/calls/{id}/answer")
     public Map<String, Object> answer(@PathVariable String id, @RequestBody AnswerBody body, Principal principal) {
         return calls.answer(currentUser.require(principal), id, body == null ? null : body.sdp());
+    }
+
+    /** Phase 2: may this lead's customer be called now, or asked first? */
+    @GetMapping("/leads/{dealId}/call-permission")
+    public Map<String, Object> permission(@PathVariable java.util.UUID dealId, Principal principal) {
+        return calls.permission(currentUser.require(principal), dealId);
+    }
+
+    @PostMapping("/leads/{dealId}/call-permission")
+    public ResponseEntity<Void> askPermission(@PathVariable java.util.UUID dealId, Principal principal) {
+        calls.askPermission(currentUser.require(principal), dealId);
+        return ResponseEntity.noContent().build();
+    }
+
+    @PostMapping("/calls")
+    public Map<String, Object> start(@RequestBody StartBody body, Principal principal) {
+        if (body == null || body.dealId() == null) {
+            throw ApiException.badRequest("deal_required", "Which lead to call is missing");
+        }
+        return calls.start(currentUser.require(principal), body.dealId(), body.sdp());
     }
 
     @PostMapping("/calls/{id}/hangup")

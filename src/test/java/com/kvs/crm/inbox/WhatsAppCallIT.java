@@ -20,6 +20,7 @@ import org.springframework.context.annotation.Import;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.ActiveProfiles;
 
+import java.sql.Timestamp;
 import java.util.UUID;
 
 import static com.kvs.crm.routing.RoutingFixtures.*;
@@ -48,6 +49,7 @@ class WhatsAppCallIT {
 
     @MockBean MetaGraph meta;
     @MockBean ChannelSettings settings;
+    @MockBean com.kvs.crm.channel.service.ContactMessenger messenger;
 
     @BeforeEach
     void reset() {
@@ -171,5 +173,100 @@ class WhatsAppCallIT {
                 .isEqualTo(owner);
         assertThatThrownBy(() -> TenantContext.callAs(TENANT, () -> calls.answer(REP_RAVI, "wacid.F1", "v=0 answer")))
                 .isInstanceOf(ApiException.class).extracting("code").isEqualTo("call_not_ringing");
+    }
+
+    // ===== Phase 2: calling the customer =====
+
+    /** An open lead of Ravi's with a WhatsApp conversation on our number; the customer last wrote this many hours before the test clock */
+    private UUID leadWithConversation(int hoursAgo) {
+        UUID contact = contact(jdbc, nextPhone(), null);
+        UUID conversation = jdbc.queryForObject(
+                "INSERT INTO " + SCHEMA + ".conversations (tenant_id, contact_id, branch_id, phone_number_id, last_inbound_at) VALUES (?, ?, ?, ?, ?) RETURNING id",
+                UUID.class, TENANT, contact, MAIN_BRANCH, PNID, Timestamp.from(TestClockConfig.MONDAY_11_IST.minusSeconds(hoursAgo * 3600L)));
+        UUID deal = lead(jdbc, contact, null);
+        jdbc.update("UPDATE " + SCHEMA + ".deals SET conversation_id = ?, assigned_to = ? WHERE id = ?", conversation, RAVI, deal);
+        return deal;
+    }
+
+    private JsonNode callStatus(String id, String state) throws Exception {
+        return json.readTree("""
+                {"id":"%s","timestamp":"1801000050","type":"call","status":"%s","recipient_id":"919900000777"}""".formatted(id, state));
+    }
+
+    @Test
+    void thePermissionCheckReadsMetasActions() throws Exception {
+        UUID deal = leadWithConversation(2);
+        when(meta.callPermission(anyString(), anyString(), anyString(), anyString())).thenReturn(json.readTree("""
+                {"permission":{"status":"no_permission"},"actions":[
+                  {"action_name":"send_call_permission_request","can_perform_action":true},
+                  {"action_name":"start_call","can_perform_action":false}]}"""));
+
+        var p = TenantContext.callAs(TENANT, () -> calls.permission(REP_RAVI, deal));
+
+        assertThat(p).containsEntry("canCall", false).containsEntry("canAsk", true).containsEntry("windowOpen", true)
+                .containsEntry("permission", "no_permission");
+    }
+
+    @Test
+    void askingOutsideThe24HourWindowIsRefused() {
+        UUID old = leadWithConversation(30);
+        assertThatThrownBy(() -> TenantContext.runAs(TENANT, () -> calls.askPermission(REP_RAVI, old)))
+                .isInstanceOf(ApiException.class).extracting("code").isEqualTo("window_closed");
+
+        UUID fresh = leadWithConversation(2);
+        when(messenger.sendCallPermissionRequest(org.mockito.ArgumentMatchers.any(), anyString())).thenReturn("wamid.ASK1");
+        TenantContext.runAs(TENANT, () -> calls.askPermission(REP_RAVI, fresh));
+        assertThat(jdbc.queryForObject("SELECT content_text FROM " + SCHEMA + ".messages WHERE message_id = 'wamid.ASK1'", String.class))
+                .startsWith("Asked to call");
+    }
+
+    @Test
+    void aCallOutThatIsAnsweredEndsWithoutACallbackTask() throws Exception {
+        UUID deal = leadWithConversation(2);
+        when(meta.startCall(anyString(), anyString(), eq(PNID), anyString(), eq("v=0 my offer"))).thenReturn("wacid.OUT1");
+
+        TenantContext.callAs(TENANT, () -> calls.start(REP_RAVI, deal, "v=0 my offer"));
+        assertThat(jdbc.queryForObject("SELECT direction || ' ' || status FROM " + SCHEMA + ".whatsapp_call WHERE id = 'wacid.OUT1'", String.class))
+                .isEqualTo("BUSINESS_INITIATED RINGING");
+        // a call out never rings for the other reps
+        assertThat(TenantContext.callAs(TENANT, () -> calls.ringing(REP_MEENA))).isEmpty();
+
+        JsonNode accepted = callStatus("wacid.OUT1", "ACCEPTED");
+        TenantContext.runAs(TENANT, () -> calls.onStatus(accepted));
+        assertThat(status("wacid.OUT1")).isEqualTo("ANSWERED");
+
+        JsonNode value = json.readTree("""
+                {"metadata":{"phone_number_id":"%s"},"calls":[{"id":"wacid.OUT1","event":"terminate","direction":"BUSINESS_INITIATED",
+                 "status":"COMPLETED","duration":61}]}""".formatted(PNID));
+        TenantContext.runAs(TENANT, () -> calls.onWebhook(value.path("calls").path(0), value, PNID));
+        assertThat(status("wacid.OUT1")).isEqualTo("ENDED");
+        assertThat(jdbc.queryForObject("SELECT duration_sec FROM " + SCHEMA + ".whatsapp_call WHERE id = 'wacid.OUT1'", Integer.class)).isEqualTo(61);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM " + SCHEMA + ".task WHERE deal_id = ?", Integer.class, deal)).isZero();
+    }
+
+    @Test
+    void aCallOutTheCustomerDeclinesOrDoesNotAnswer() throws Exception {
+        UUID deal = leadWithConversation(2);
+        when(meta.startCall(anyString(), anyString(), anyString(), anyString(), anyString())).thenReturn("wacid.OUT2", "wacid.OUT3");
+
+        TenantContext.callAs(TENANT, () -> calls.start(REP_RAVI, deal, "v=0 offer"));
+        JsonNode rejected = callStatus("wacid.OUT2", "REJECTED");
+        TenantContext.runAs(TENANT, () -> calls.onStatus(rejected));
+        assertThat(status("wacid.OUT2")).isEqualTo("DECLINED");
+
+        TenantContext.callAs(TENANT, () -> calls.start(REP_RAVI, deal, "v=0 offer"));
+        TenantContext.runAs(TENANT, () -> calls.hangup(REP_RAVI, "wacid.OUT3")); // the rep gives up while it rings
+        verify(meta).endCall(anyString(), anyString(), anyString(), eq("wacid.OUT3"), eq("terminate"));
+        assertThat(status("wacid.OUT3")).isEqualTo("MISSED");
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM " + SCHEMA + ".task WHERE deal_id = ?", Integer.class, deal)).isZero();
+    }
+
+    @Test
+    void noPermissionFromMetaGivesAPlainReason() {
+        UUID deal = leadWithConversation(2);
+        when(meta.startCall(anyString(), anyString(), anyString(), anyString(), anyString()))
+                .thenThrow(new MetaCallException(new MetaError("connect", 138006, null, null, "No approved call permission")));
+        assertThatThrownBy(() -> TenantContext.callAs(TENANT, () -> calls.start(REP_RAVI, deal, "v=0 offer")))
+                .isInstanceOf(ApiException.class).hasMessageContaining("Ask for permission first");
     }
 }

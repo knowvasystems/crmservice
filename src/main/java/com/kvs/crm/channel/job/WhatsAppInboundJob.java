@@ -83,6 +83,10 @@ public class WhatsAppInboundJob implements JobHandler {
                         calls.onWebhook(call, value, phoneNumberId);
                     }
                     for (JsonNode status : value.path("statuses")) {
+                        if ("call".equals(status.path("type").asText(""))) {
+                            calls.onStatus(status);
+                            continue;
+                        }
                         processor.status(status);
                     }
                 }

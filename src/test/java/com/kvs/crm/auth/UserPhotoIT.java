@@ -48,7 +48,7 @@ class UserPhotoIT {
     }
 
     private UserRef newRep(String email) {
-        UUID id = TenantContext.callAs(TENANT, () -> users.createRep(MANAGER_USER, "Photo Rep", email, null, PASSWORD, 20, 5, "1.00"));
+        UUID id = TenantContext.callAs(TENANT, () -> users.addUser(MANAGER_USER, "Photo Rep", email, null, "REP", 20, 5, "1.00", null).userId());
         return new UserRef(id, "REP");
     }
 
@@ -60,8 +60,9 @@ class UserPhotoIT {
 
     @Test
     void aRepUploadsTheirPhotoAndAColleagueSeesASmallCopy() throws Exception {
-        UserRef rep = newRep("new-photo-1@acme.example.test");
-        assertThat(auth.login("new-photo-1@acme.example.test", PASSWORD).user()).containsEntry("photo", false);
+        var added = TenantContext.callAs(TENANT, () -> users.addUser(MANAGER_USER, "Photo Rep", "new-photo-1@acme.example.test", null, "REP", 20, 5, "1.00", null));
+        UserRef rep = new UserRef(added.userId(), "REP");
+        assertThat(auth.login("new-photo-1@acme.example.test", added.temporaryPassword()).user()).containsEntry("photo", false);
 
         photos.upload(rep, new MockMultipartFile("file", "me.jpg", "image/jpeg", jpeg(512, 512)));
 

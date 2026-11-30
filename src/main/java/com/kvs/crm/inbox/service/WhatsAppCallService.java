@@ -53,10 +53,15 @@ public class WhatsAppCallService {
     private final ChannelSettings settings;
     private final ApplicationEventPublisher events;
     private final Clock clock;
+    private final com.kvs.crm.channel.service.ContactMessenger messenger;
+    private final com.kvs.crm.channel.service.SendingNumber sendingNumber;
 
     public WhatsAppCallService(JdbcTemplate jdbc, ContactService contacts, ConversationService conversations, LeadService leads,
                                LeadBranch leadBranch, RoutingEngine routing, MetaGraph meta, ChannelSettings settings,
-                               ApplicationEventPublisher events, Clock clock) {
+                               ApplicationEventPublisher events, Clock clock,
+                               com.kvs.crm.channel.service.ContactMessenger messenger, com.kvs.crm.channel.service.SendingNumber sendingNumber) {
+        this.messenger = messenger;
+        this.sendingNumber = sendingNumber;
         this.jdbc = jdbc;
         this.contacts = contacts;
         this.conversations = conversations;
@@ -69,9 +74,18 @@ public class WhatsAppCallService {
         this.clock = clock;
     }
 
-    private record Call(String id, UUID dealId, UUID conversationId, UUID contactId, String phoneNumberId, String status,
-                        UUID answeredBy, Instant answeredAt) {
+    /** answeredBy is the person on our side: who answered a call in, or who placed a call out */
+    private record Call(String id, UUID dealId, UUID conversationId, UUID contactId, String phoneNumberId, String direction,
+                        String status, UUID answeredBy, Instant answeredAt) {
+        boolean outgoing() {
+            return "BUSINESS_INITIATED".equals(direction);
+        }
     }
+
+    /** What the customer sees when asked for permission to call (plan 11, Phase 2) */
+    static final String PERMISSION_TEXT = "May we call you on WhatsApp about your enquiry?";
+    /** How long the connect webhook of a call out waits for the call's row (Meta can answer before our insert commits) */
+    private static final int ROW_WAIT_TRIES = 15;
 
     // ===== Meta's webhook =====
 
@@ -87,7 +101,12 @@ public class WhatsAppCallService {
             return;
         }
         if ("BUSINESS_INITIATED".equals(text(call, "direction"))) {
-            return; // calls we make are Phase 2
+            if ("connect".equals(event)) {
+                outgoingAnswer(id, call);
+            } else if ("terminate".equals(event)) {
+                terminate(id, call);
+            }
+            return;
         }
         if ("connect".equals(event)) {
             connect(id, call, value, phoneNumberId);
@@ -148,9 +167,11 @@ public class WhatsAppCallService {
         } else {
             jdbc.update("UPDATE whatsapp_call SET status = 'MISSED', offer_sdp = NULL, ended_at = ?, error = ? WHERE id = ?",
                     Timestamp.from(now), error, id);
-            missed(c, now);
+            if (!c.outgoing()) {
+                missed(c, now);
+            }
         }
-        ring(c.dealId(), "call.ended", Map.of("callId", id, "dealId", c.dealId()));
+        tell(c, "call.ended", Map.of("callId", id, "dealId", c.dealId()));
     }
 
     /** Nobody answered: route the lead if it has no owner, and give the owner a callback task, as for an Exotel missed call */
@@ -212,7 +233,8 @@ public class WhatsAppCallService {
         if (c == null) {
             throw ApiException.notFound();
         }
-        if (!"ANSWERED".equals(c.status())) {
+        boolean calling = c.outgoing() && "RINGING".equals(c.status());
+        if (!"ANSWERED".equals(c.status()) && !calling) {
             return; // already ended: nothing to do
         }
         if (!caller.id().equals(c.answeredBy()) && !caller.isManager()) {
@@ -225,15 +247,19 @@ public class WhatsAppCallService {
             log.warn("WhatsApp terminate failed for a call: {}", e.error().message());
         }
         Instant now = clock.instant();
-        jdbc.update("UPDATE whatsapp_call SET status = 'ENDED', ended_at = ?, duration_sec = ? WHERE id = ?",
-                Timestamp.from(now), (int) Duration.between(c.answeredAt(), now).toSeconds(), callId);
-        ring(c.dealId(), "call.ended", Map.of("callId", callId, "dealId", c.dealId()));
+        if (calling) {
+            jdbc.update("UPDATE whatsapp_call SET status = 'MISSED', ended_at = ? WHERE id = ?", Timestamp.from(now), callId);
+        } else {
+            jdbc.update("UPDATE whatsapp_call SET status = 'ENDED', ended_at = ?, duration_sec = ? WHERE id = ?",
+                    Timestamp.from(now), (int) Duration.between(c.answeredAt(), now).toSeconds(), callId);
+        }
+        tell(c, "call.ended", Map.of("callId", callId, "dealId", c.dealId()));
     }
 
     /** The calls still ringing that this person may answer, for a browser that opens after the ring started */
     public List<Map<String, Object>> ringing(UserRef caller) {
         return jdbc.query("SELECT w.id, w.deal_id, w.conversation_id, w.offer_sdp, c.name, c.phone FROM whatsapp_call w "
-                        + "JOIN contacts c ON c.id = w.contact_id WHERE w.status = 'RINGING' AND w.created_at > ? ORDER BY w.created_at",
+                        + "JOIN contacts c ON c.id = w.contact_id WHERE w.status = 'RINGING' AND w.direction = 'USER_INITIATED' AND w.created_at > ? ORDER BY w.created_at",
                 (rs, i) -> {
                     Map<String, Object> m = new HashMap<>();
                     m.put("callId", rs.getString("id"));
@@ -245,6 +271,173 @@ public class WhatsAppCallService {
                     return m;
                 }, Timestamp.from(clock.instant().minus(Duration.ofMinutes(2))))
                 .stream().filter(m -> mayAnswer(caller, (UUID) m.get("dealId"))).toList();
+    }
+
+    // ===== Calling the customer (Phase 2) =====
+
+    /**
+     * Whether this person may call the lead's customer now, or ask them for permission first. Meta decides: a customer
+     * who called us in the last 7 days, or who allowed calls, may be called; anyone else must be asked, at most once a day
+     * and twice a week. Asking without a template is only possible inside the 24-hour window.
+     */
+    public Map<String, Object> permission(UserRef caller, UUID dealId) {
+        Target t = target(caller, dealId);
+        JsonNode body;
+        try {
+            body = meta.callPermission("call_permissions", token(t.phoneNumberId()), t.phoneNumberId(), t.to());
+        } catch (MetaCallException e) {
+            throw ApiException.badRequest("call_failed", "WhatsApp did not say whether this customer can be called: " + e.error().message());
+        }
+        boolean canCall = false;
+        boolean canAsk = false;
+        for (JsonNode a : body.path("actions")) {
+            String name = a.path("action_name").asText("");
+            boolean ok = a.path("can_perform_action").asBoolean(false);
+            if ("start_call".equals(name)) {
+                canCall = ok;
+            } else if ("send_call_permission_request".equals(name)) {
+                canAsk = ok;
+            }
+        }
+        Map<String, Object> m = new HashMap<>();
+        m.put("permission", body.path("permission").path("status").asText("no_permission"));
+        m.put("canCall", canCall);
+        m.put("canAsk", canAsk);
+        m.put("windowOpen", t.windowOpen());
+        return m;
+    }
+
+    /** Sends WhatsApp's "may we call you?" message. Free-form, so only inside the 24-hour window. */
+    @Transactional
+    public void askPermission(UserRef caller, UUID dealId) {
+        Target t = target(caller, dealId);
+        if (!t.windowOpen()) {
+            throw ApiException.conflict("window_closed", "The customer last wrote over 24 hours ago. Asking now needs an approved call-permission template, which is not set up yet.");
+        }
+        String metaId;
+        try {
+            metaId = messenger.sendCallPermissionRequest(t.contactId(), PERMISSION_TEXT);
+        } catch (RuntimeException e) {
+            throw ApiException.badRequest("call_failed", "WhatsApp did not send the request: " + e.getMessage());
+        }
+        Timestamp at = Timestamp.from(clock.instant());
+        jdbc.update("INSERT INTO messages (tenant_id, conversation_id, phone_number_id, sender_type, sender_id, content_type, content_text, message_id, status, created_at) "
+                + "VALUES (?, ?, ?, 'agent', ?, 'interactive', ?, ?, 'sent', ?)", tenant(), t.conversationId(), t.phoneNumberId(), caller.id(),
+                "Asked to call: " + PERMISSION_TEXT, metaId, at);
+        jdbc.update("UPDATE conversations SET last_message_text = ?, last_message_at = ?, updated_at = ? WHERE id = ?",
+                "Asked to call on WhatsApp", at, at, t.conversationId());
+    }
+
+    /** Calls the customer with this browser's SDP offer. Meta's connect webhook brings the answer to this person's browser. */
+    @Transactional
+    public Map<String, Object> start(UserRef caller, UUID dealId, String sdpOffer) {
+        if (sdpOffer == null || sdpOffer.isBlank()) {
+            throw ApiException.badRequest("sdp_required", "The browser's call offer is missing");
+        }
+        Target t = target(caller, dealId);
+        String id;
+        try {
+            id = meta.startCall("connect", token(t.phoneNumberId()), t.phoneNumberId(), t.to(), sdpOffer);
+        } catch (MetaCallException e) {
+            Integer code = e.error().code();
+            String why = code != null && code == 138006 ? "The customer has not allowed calls. Ask for permission first."
+                    : code != null && code == 138037 ? "The number has reached WhatsApp's calling limit for now."
+                    : "WhatsApp did not place the call: " + e.error().message();
+            throw ApiException.badRequest("call_failed", why);
+        }
+        jdbc.update("INSERT INTO whatsapp_call (id, tenant_id, deal_id, conversation_id, contact_id, phone_number_id, direction, status, answered_by, created_at) "
+                        + "VALUES (?, ?, ?, ?, ?, ?, 'BUSINESS_INITIATED', 'RINGING', ?, ?)",
+                id, tenant(), dealId, t.conversationId(), t.contactId(), t.phoneNumberId(), caller.id(), Timestamp.from(clock.instant()));
+        return Map.of("callId", id, "dealId", dealId);
+    }
+
+    /** Meta's answer to our offer, for the browser that placed the call. It can arrive before start() has committed the row. */
+    private void outgoingAnswer(String id, JsonNode call) {
+        String sdp = call.path("session").path("sdp").asText(null);
+        if (sdp == null) {
+            return;
+        }
+        Call c = find(id, false);
+        for (int i = 0; c == null && i < ROW_WAIT_TRIES; i++) {
+            try {
+                Thread.sleep(200);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+            c = find(id, false);
+        }
+        if (c == null || c.answeredBy() == null) {
+            log.warn("WhatsApp connect for a call out this service did not place");
+            return;
+        }
+        events.publishEvent(LiveEvent.toRep(tenant(), c.answeredBy(), "call.answer", Map.of("callId", id, "dealId", c.dealId(), "sdp", sdp)));
+    }
+
+    /** A call status (value.statuses[] with type "call") for a call out: RINGING, ACCEPTED or REJECTED */
+    @Transactional
+    public void onStatus(JsonNode status) {
+        if (!"call".equals(text(status, "type"))) {
+            return;
+        }
+        String id = text(status, "id");
+        String state = text(status, "status");
+        Call c = id == null ? null : find(id, true);
+        if (c == null || !c.outgoing() || state == null) {
+            return;
+        }
+        Instant now = clock.instant();
+        if ("ACCEPTED".equals(state) && "RINGING".equals(c.status())) {
+            jdbc.update("UPDATE whatsapp_call SET status = 'ANSWERED', answered_at = ? WHERE id = ?", Timestamp.from(now), id);
+        } else if ("REJECTED".equals(state) && "RINGING".equals(c.status())) {
+            jdbc.update("UPDATE whatsapp_call SET status = 'DECLINED', ended_at = ? WHERE id = ?", Timestamp.from(now), id);
+            tell(c, "call.ended", Map.of("callId", id, "dealId", c.dealId(), "reason", "declined"));
+            return;
+        }
+        tell(c, "call.status", Map.of("callId", id, "dealId", c.dealId(), "status", state));
+    }
+
+    private record Target(UUID contactId, UUID conversationId, String phoneNumberId, String to, boolean windowOpen) {
+    }
+
+    /** The customer and number a call out goes to: the lead's WhatsApp conversation and the number it uses */
+    private Target target(UserRef caller, UUID dealId) {
+        if (!mayAnswer(caller, dealId)) {
+            throw ApiException.forbidden("not_your_call", "This lead is for another branch.");
+        }
+        List<Target> rows = jdbc.query("SELECT d.contact_id, d.conversation_id, d.status, c.phone, v.last_inbound_at FROM deals d "
+                        + "JOIN contacts c ON c.id = d.contact_id LEFT JOIN conversations v ON v.id = d.conversation_id WHERE d.id = ?",
+                (rs, i) -> {
+                    if (!"open".equals(rs.getString("status"))) {
+                        throw ApiException.conflict("lead_closed", "Only an open lead can be called");
+                    }
+                    UUID conversationId = rs.getObject("conversation_id", UUID.class);
+                    if (conversationId == null) {
+                        throw ApiException.conflict("no_whatsapp", "This lead has no WhatsApp conversation to call from.");
+                    }
+                    String digits = rs.getString("phone") == null ? "" : rs.getString("phone").replaceAll("[^0-9]", "");
+                    if (digits.isEmpty()) {
+                        throw ApiException.conflict("no_phone", "The customer has no phone number");
+                    }
+                    Timestamp last = rs.getTimestamp("last_inbound_at");
+                    boolean open = last != null && clock.instant().isBefore(last.toInstant().plus(Duration.ofHours(24)));
+                    return new Target(rs.getObject("contact_id", UUID.class), conversationId, sendingNumber.forConversation(conversationId), digits, open);
+                }, dealId);
+        if (rows.isEmpty()) {
+            throw ApiException.notFound();
+        }
+        return rows.get(0);
+    }
+
+    /** A call in rings for several people; a call out concerns only the person who placed it */
+    private void tell(Call c, String type, Map<String, Object> data) {
+        if (c.outgoing()) {
+            if (c.answeredBy() != null) {
+                events.publishEvent(LiveEvent.toRep(tenant(), c.answeredBy(), type, data));
+            }
+        } else {
+            ring(c.dealId(), type, data);
+        }
     }
 
     // ===== Who rings =====
@@ -299,10 +492,10 @@ public class WhatsAppCallService {
     }
 
     private Call find(String id, boolean lock) {
-        List<Call> rows = jdbc.query("SELECT id, deal_id, conversation_id, contact_id, phone_number_id, status, answered_by, answered_at "
+        List<Call> rows = jdbc.query("SELECT id, deal_id, conversation_id, contact_id, phone_number_id, direction, status, answered_by, answered_at "
                         + "FROM whatsapp_call WHERE id = ?" + (lock ? " FOR UPDATE" : ""),
                 (rs, i) -> new Call(rs.getString("id"), rs.getObject("deal_id", UUID.class), rs.getObject("conversation_id", UUID.class),
-                        rs.getObject("contact_id", UUID.class), rs.getString("phone_number_id"), rs.getString("status"),
+                        rs.getObject("contact_id", UUID.class), rs.getString("phone_number_id"), rs.getString("direction"), rs.getString("status"),
                         rs.getObject("answered_by", UUID.class),
                         rs.getTimestamp("answered_at") == null ? null : rs.getTimestamp("answered_at").toInstant()),
                 id);

@@ -33,6 +33,12 @@ public class ContactMessenger {
         return whatsapp.sendText(target.phoneNumberId(), target.to(), body);
     }
 
+    /** Asks the contact for permission to call them on WhatsApp, from the number of their conversation */
+    public String sendCallPermissionRequest(UUID contactId, String body) {
+        Target target = target(contactId);
+        return whatsapp.sendCallPermissionRequest(target.phoneNumberId(), target.to(), body);
+    }
+
     public String sendButtons(UUID contactId, String body, List<Map<String, String>> buttons) {
         Target target = target(contactId);
         return whatsapp.sendButtons(target.phoneNumberId(), target.to(), body, buttons);

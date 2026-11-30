@@ -11,62 +11,118 @@ import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.security.SecureRandom;
+import java.sql.Timestamp;
+import java.time.Clock;
+import java.time.Duration;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 
 /**
- * Creating reps and setting passwords. Passwords are checked against a minimum length and stored only as BCrypt hashes;
- * no response or log ever carries one.
+ * Adding users, temporary passwords, resets, deactivation. Passwords are stored only as BCrypt hashes and never returned
+ * except once, as the temporary password a manager hands over; nothing logs one. Plan 12.
  */
 @Service
 public class UserAdminService {
 
     public static final int MIN_PASSWORD_LENGTH = 10;
+    /** A temporary password works this long, and the user must then choose their own */
+    public static final Duration TEMP_PASSWORD_LIFETIME = Duration.ofHours(72);
+
+    /** Without look-alikes: no i, l, o, 0 or 1 */
+    private static final String TEMP_ALPHABET = "abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ23456789";
+    private static final int TEMP_LENGTH = 12;
+    private static final SecureRandom RANDOM = new SecureRandom();
+
+    /** A new user and their temporary password, shown once */
+    public record NewUser(UUID userId, String temporaryPassword) {
+    }
 
     private final JdbcTemplate jdbc;
     private final LeadAccess access;
+    private final Clock clock;
     private final PasswordEncoder encoder = new BCryptPasswordEncoder();
 
-    public UserAdminService(JdbcTemplate jdbc, LeadAccess access) {
+    public UserAdminService(JdbcTemplate jdbc, LeadAccess access, Clock clock) {
         this.jdbc = jdbc;
         this.access = access;
-    }
-
-    /** A rep with a login and a rep profile. Only managers can create reps. */
-    @Transactional
-    public UUID createRep(UserRef caller, String name, String email, String phone, String password,
-                          int maxActiveLeads, int maxNewPerHour, String weight) {
-        return createRep(caller, name, email, phone, password, maxActiveLeads, maxNewPerHour, weight, null);
+        this.clock = clock;
     }
 
     /**
-     * As above, and the rep works at the given branches. Without any, the rep works at the tenant's first branch. A manager
-     * may only give branches they work at themselves.
+     * Adds a user with a temporary password. A manager adds reps, who work at the manager's own branches. An admin adds reps,
+     * managers and admins. Without branches, a rep or manager works at the tenant's first branch; an admin has none.
      */
     @Transactional
-    public UUID createRep(UserRef caller, String name, String email, String phone, String password,
-                          int maxActiveLeads, int maxNewPerHour, String weight, List<UUID> branchIds) {
+    public NewUser addUser(UserRef caller, String name, String email, String phone, String role,
+                           int maxActiveLeads, int maxNewPerHour, String weight, List<UUID> branchIds) {
         access.requireManager(caller);
         requireText(name, "name_required", "Name is required");
         requireText(email, "email_required", "Email is required");
-        requirePassword(password);
+        String wanted = role == null || role.isBlank() ? "REP" : role.trim().toUpperCase();
+        if (!List.of("REP", "MANAGER", "ADMIN").contains(wanted)) {
+            throw ApiException.badRequest("role_invalid", "The role must be REP, MANAGER or ADMIN");
+        }
+        if (!caller.isAdmin() && !"REP".equals(wanted)) {
+            throw ApiException.forbidden("reps_only_for_managers", "A manager can add reps only");
+        }
         String tenant = tenant();
-        String hash = encoder.encode(password);
+        String temp = temporaryPassword();
         UUID id;
         try {
             id = jdbc.queryForObject(
-                    "INSERT INTO common.users (tenant_id, name, email, phone_e164, password_hash, role, active) "
-                            + "VALUES (?, ?, ?, ?, ?, 'REP', true) RETURNING id",
-                    UUID.class, tenant, name.trim(), email.trim().toLowerCase(), blankToNull(phone), hash);
+                    "INSERT INTO common.users (tenant_id, name, email, phone_e164, password_hash, role, active, "
+                            + "must_change_password, temp_password_expires_at) "
+                            + "VALUES (?, ?, ?, ?, ?, ?, true, true, ?) RETURNING id",
+                    UUID.class, tenant, name.trim(), email.trim().toLowerCase(), blankToNull(phone),
+                    encoder.encode(temp), wanted, expiry());
         } catch (DuplicateKeyException e) {
             throw ApiException.conflict("duplicate_user", "A user with this email or phone already exists");
         }
-        jdbc.update("INSERT INTO rep_profile (user_id, tenant_id, max_active_leads, max_new_per_hour, weight, status) "
-                        + "VALUES (?, ?, ?, ?, ?::numeric, 'OFFLINE')",
-                id, tenant, maxActiveLeads, maxNewPerHour, weight == null ? "1.00" : weight);
-        setBranches(caller, id, branchIds);
-        return id;
+        if ("REP".equals(wanted)) {
+            jdbc.update("INSERT INTO rep_profile (user_id, tenant_id, max_active_leads, max_new_per_hour, weight, status) "
+                            + "VALUES (?, ?, ?, ?, ?::numeric, 'OFFLINE')",
+                    id, tenant, maxActiveLeads, maxNewPerHour, weight == null ? "1.00" : weight);
+        }
+        if (!"ADMIN".equals(wanted)) {
+            writeBranches(caller, id, branchIds);
+        }
+        audit(tenant, caller.id(), id, "CREATED");
+        return new NewUser(id, temp);
+    }
+
+    /**
+     * Gives a user a new temporary password, for a forgotten one, and signs them out everywhere: the old password and every
+     * session stop working at once. Returns the temporary password, shown once.
+     */
+    @Transactional
+    public String resetPassword(UserRef caller, UUID userId) {
+        access.requireManager(caller);
+        requireMayManage(caller, userId);
+        String temp = temporaryPassword();
+        jdbc.update("UPDATE common.users SET password_hash = ?, must_change_password = true, temp_password_expires_at = ?, "
+                + "token_version = token_version + 1 WHERE id = ?", encoder.encode(temp), expiry(), userId);
+        audit(tenant(), caller.id(), userId, "RESET");
+        return temp;
+    }
+
+    /**
+     * Deactivates or reactivates a rep or manager. Deactivating ends their sessions at once. A rep who still owns open
+     * leads cannot be deactivated until those leads are moved to someone else.
+     */
+    @Transactional
+    public void setActive(UserRef caller, UUID userId, boolean active) {
+        access.requireManager(caller);
+        requireMayManage(caller, userId);
+        if (!active) {
+            Integer open = jdbc.queryForObject("SELECT count(*) FROM deals WHERE assigned_to = ? AND status = 'open'", Integer.class, userId);
+            if (open != null && open > 0) {
+                throw ApiException.conflict("has_open_leads", "Move their " + open + " open leads to someone else first");
+            }
+        }
+        jdbc.update("UPDATE common.users SET active = ?, token_version = token_version + 1 WHERE id = ?", active, userId);
+        audit(tenant(), caller.id(), userId, active ? "REACTIVATED" : "DEACTIVATED");
     }
 
     /**
@@ -76,6 +132,12 @@ public class UserAdminService {
     @Transactional
     public void setBranches(UserRef caller, UUID userId, List<UUID> branchIds) {
         access.requireManager(caller);
+        requireMayManage(caller, userId);
+        writeBranches(caller, userId, branchIds);
+    }
+
+    /** As setBranches, without the check on the user: a user being added has no branch yet. */
+    private void writeBranches(UserRef caller, UUID userId, List<UUID> branchIds) {
         Set<UUID> allowed = branchesOf(caller);
         List<UUID> wanted;
         if (branchIds != null && !branchIds.isEmpty()) {
@@ -113,24 +175,62 @@ public class UserAdminService {
         return new java.util.HashSet<>(jdbc.queryForList("SELECT branch_id FROM user_branch WHERE user_id = ?", UUID.class, caller.id()));
     }
 
-    /** A user changes their own password. The current password must be right. */
+    /**
+     * A user changes their own password. The current one must be right; a temporary one counts. The new one may not be the
+     * same. Every other session ends, and the caller gets a fresh token from the password endpoint.
+     */
+    @Transactional
     public void changeOwnPassword(UserRef caller, String currentPassword, String newPassword) {
         String hash = jdbc.queryForObject("SELECT password_hash FROM common.users WHERE id = ?", String.class, caller.id());
         if (currentPassword == null || !encoder.matches(currentPassword, hash)) {
             throw new ApiException(HttpStatus.UNAUTHORIZED, "invalid_credentials", "The current password is not right");
         }
         requirePassword(newPassword);
-        jdbc.update("UPDATE common.users SET password_hash = ? WHERE id = ?", encoder.encode(newPassword), caller.id());
+        if (encoder.matches(newPassword, hash)) {
+            throw ApiException.badRequest("same_password", "Choose a password different from the current one");
+        }
+        jdbc.update("UPDATE common.users SET password_hash = ?, must_change_password = false, temp_password_expires_at = NULL, "
+                + "token_version = token_version + 1 WHERE id = ?", encoder.encode(newPassword), caller.id());
+        audit(tenant(), caller.id(), caller.id(), "PASSWORD_CHANGED");
     }
 
-    /** A manager sets a new password for a rep, for example after a lost one */
-    public void resetPassword(UserRef caller, UUID userId, String newPassword) {
-        access.requireManager(caller);
-        requirePassword(newPassword);
-        int updated = jdbc.update("UPDATE common.users SET password_hash = ? WHERE id = ?", encoder.encode(newPassword), userId);
-        if (updated == 0) {
+    /**
+     * Who the caller may reset, re-branch or deactivate. Nobody does their own here (the Me page asks for the current password).
+     * An admin's account is not changed here. An admin may change any rep or manager of the tenant. A manager may change only
+     * reps who work at a branch the manager works at. A user of another tenant counts as not found.
+     */
+    private void requireMayManage(UserRef caller, UUID target) {
+        if (caller.id().equals(target)) {
+            throw ApiException.forbidden("use_own_password", "Change your own password on the Me page");
+        }
+        List<String> roles = jdbc.queryForList("SELECT role FROM common.users WHERE id = ? AND tenant_id = ?", String.class, target, tenant());
+        if (roles.isEmpty()) {
             throw ApiException.notFound();
         }
+        String role = roles.get(0);
+        if ("ADMIN".equals(role)) {
+            throw ApiException.forbidden("admin_account", "An admin's account is not changed from here");
+        }
+        if (caller.isAdmin()) {
+            return;
+        }
+        if (!"REP".equals(role)) {
+            throw ApiException.forbidden("reps_only", "A manager can change only reps");
+        }
+        Set<UUID> allowed = branchesOf(caller);
+        List<UUID> theirs = jdbc.queryForList("SELECT branch_id FROM user_branch WHERE user_id = ?", UUID.class, target);
+        if (theirs.stream().noneMatch(allowed::contains)) {
+            throw ApiException.forbidden("not_your_rep", "That rep does not work at a branch you work at");
+        }
+    }
+
+    private void audit(String tenant, UUID actor, UUID target, String action) {
+        jdbc.update("INSERT INTO common.user_audit (tenant_id, actor_id, target_id, action) VALUES (?, ?, ?, ?)",
+                tenant, actor, target, action);
+    }
+
+    private Timestamp expiry() {
+        return Timestamp.from(clock.instant().plus(TEMP_PASSWORD_LIFETIME));
     }
 
     static void requirePassword(String password) {
@@ -138,6 +238,14 @@ public class UserAdminService {
             throw ApiException.badRequest("weak_password",
                     "The password must be at least " + MIN_PASSWORD_LENGTH + " characters");
         }
+    }
+
+    static String temporaryPassword() {
+        StringBuilder sb = new StringBuilder(TEMP_LENGTH);
+        for (int i = 0; i < TEMP_LENGTH; i++) {
+            sb.append(TEMP_ALPHABET.charAt(RANDOM.nextInt(TEMP_ALPHABET.length())));
+        }
+        return sb.toString();
     }
 
     private static void requireText(String value, String code, String message) {

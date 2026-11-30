@@ -9,6 +9,8 @@ import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 
+import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -18,8 +20,9 @@ import java.util.UUID;
 
 /**
  * Sign-in for the CRM: an email and password checked against common.users (BCrypt), and an ms-core token that lasts 30
- * minutes. The token carries the claims ms-core's JwtAuthenticationFilter reads: userId, tenantId and roles.
- * In the platform, authservice takes this over; the token format stays the same.
+ * minutes. The token carries the claims ms-core's JwtAuthenticationFilter reads: userId, tenantId and roles, plus "tv", the
+ * user's token version. A reset, a password change or a deactivation moves the version on, and SessionGuard then refuses
+ * the older tokens. In the platform, authservice takes this over; the token format stays the same.
  */
 @Service
 public class AuthService {
@@ -29,6 +32,13 @@ public class AuthService {
     /** Returned to the web app. The token is the bearer for every later call. */
     public record Session(String accessToken, Instant expiresAt, Map<String, Object> user) {
     }
+
+    private record Account(UUID id, String name, String email, String role, String tenantId, String passwordHash, boolean active,
+                           boolean hasPhoto, boolean mustChange, Instant tempExpires, int tokenVersion) {
+    }
+
+    private static final String COLUMNS = "id, name, email, role, tenant_id, password_hash, active, photo_key IS NOT NULL AS has_photo, "
+            + "must_change_password, temp_password_expires_at, token_version";
 
     private final JdbcTemplate jdbc;
     private final JwtTokenService tokens;
@@ -43,10 +53,6 @@ public class AuthService {
         this.tokens = tokens;
         this.limiter = limiter;
         this.clock = clock;
-    }
-
-    private record Account(UUID id, String name, String email, String role, String tenantId, String passwordHash, boolean active,
-                           boolean hasPhoto) {
     }
 
     public Session login(String email, String password) {
@@ -66,7 +72,12 @@ public class AuthService {
             limiter.recordFailure(key, clock.instant());
             throw new ApiException(HttpStatus.UNAUTHORIZED, "invalid_credentials", "Email or password is not right");
         }
+        if (account.mustChange() && account.tempExpires() != null && !clock.instant().isBefore(account.tempExpires())) {
+            throw new ApiException(HttpStatus.UNAUTHORIZED, "temporary_password_expired",
+                    "This temporary password has expired. Ask your manager for a new one.");
+        }
         limiter.clear(key);
+        jdbc.update("UPDATE common.users SET last_login_at = now() WHERE id = ?", account.id());
         return issue(account);
     }
 
@@ -92,7 +103,8 @@ public class AuthService {
         Map<String, Object> claims = Map.of(
                 "userId", account.id().toString(),
                 "tenantId", account.tenantId(),
-                "roles", List.of("ROLE_" + account.role()));
+                "roles", List.of("ROLE_" + account.role()),
+                "tv", account.tokenVersion());
         String token = tokens.generateToken(account.email(), claims, TOKEN_TTL.toMillis());
         return new Session(token, expires, profile(account));
     }
@@ -104,24 +116,24 @@ public class AuthService {
                 "email", account.email(),
                 "role", account.role(),
                 "tenantId", account.tenantId(),
-                "photo", account.hasPhoto());
+                "photo", account.hasPhoto(),
+                "mustChangePassword", account.mustChange());
     }
 
     private Account accountByEmail(String lowerEmail) {
-        List<Account> rows = jdbc.query(
-                "SELECT id, name, email, role, tenant_id, password_hash, active, photo_key IS NOT NULL AS has_photo FROM common.users WHERE lower(email) = ?",
+        List<Account> rows = jdbc.query("SELECT " + COLUMNS + " FROM common.users WHERE lower(email) = ?",
                 (rs, i) -> readAccount(rs), lowerEmail);
         return rows.isEmpty() ? null : rows.get(0);
     }
 
     private Account accountById(UUID id) {
-        List<Account> rows = jdbc.query(
-                "SELECT id, name, email, role, tenant_id, password_hash, active, photo_key IS NOT NULL AS has_photo FROM common.users WHERE id = ?",
+        List<Account> rows = jdbc.query("SELECT " + COLUMNS + " FROM common.users WHERE id = ?",
                 (rs, i) -> readAccount(rs), id);
         return rows.isEmpty() ? null : rows.get(0);
     }
 
-    private static Account readAccount(java.sql.ResultSet rs) throws java.sql.SQLException {
+    private static Account readAccount(ResultSet rs) throws SQLException {
+        java.sql.Timestamp expires = rs.getTimestamp("temp_password_expires_at");
         return new Account(
                 rs.getObject("id", UUID.class),
                 rs.getString("name"),
@@ -130,6 +142,9 @@ public class AuthService {
                 rs.getString("tenant_id"),
                 rs.getString("password_hash"),
                 rs.getBoolean("active"),
-                rs.getBoolean("has_photo"));
+                rs.getBoolean("has_photo"),
+                rs.getBoolean("must_change_password"),
+                expires == null ? null : expires.toInstant(),
+                rs.getInt("token_version"));
     }
 }

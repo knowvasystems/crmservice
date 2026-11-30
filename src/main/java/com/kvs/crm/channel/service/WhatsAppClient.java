@@ -64,6 +64,19 @@ public class WhatsAppClient {
                 "text", Map.of("body", body)));
     }
 
+    /** Asks the customer for permission to call them (free-form: only inside the 24-hour window). Plan 11, Phase 2. */
+    public String sendCallPermissionRequest(String phoneNumberId, String to, String body) {
+        return send(phoneNumberId, Map.of(
+                "messaging_product", "whatsapp",
+                "recipient_type", "individual",
+                "to", to,
+                "type", "interactive",
+                "interactive", Map.of(
+                        "type", "call_permission_request",
+                        "action", Map.of("name", "call_permission_request"),
+                        "body", Map.of("text", body))));
+    }
+
     /** Sends an approved template. Used outside the 24-hour customer-service window. */
     public String sendTemplate(String phoneNumberId, String to, String name, String language, List<String> params) {
         Map<String, Object> template = Map.of(

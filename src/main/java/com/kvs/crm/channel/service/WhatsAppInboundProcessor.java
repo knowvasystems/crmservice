@@ -221,6 +221,14 @@ public class WhatsAppInboundProcessor {
                     return new Content("text", message.path("text").path("body").asText(null), null, null, null);
                 case "interactive": {
                     JsonNode interactive = message.path("interactive");
+                    if ("call_permission_reply".equals(field(interactive, "type"))) {
+                        // The customer's answer to "may we call you?" (plan 11, Phase 2)
+                        JsonNode r = interactive.path("call_permission_reply");
+                        boolean yes = "accept".equals(field(r, "response"));
+                        String text = !yes ? "Declined calls from the business"
+                                : r.path("is_permanent").asBoolean(false) ? "Allowed calls from the business" : "Allowed calls from the business for 7 days";
+                        return new Content("interactive", text, null, null, "call_permission:" + (yes ? "accept" : "reject"));
+                    }
                     JsonNode reply = interactive.has("button_reply") ? interactive.path("button_reply") : interactive.path("list_reply");
                     return new Content("interactive", field(reply, "title"), null, null, field(reply, "id"));
                 }

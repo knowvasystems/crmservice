@@ -91,7 +91,7 @@ public class WhatsAppWebhookController {
             for (JsonNode change : entry.path("changes")) {
                 JsonNode value = change.path("value");
                 String phoneNumberId = value.path("metadata").path("phone_number_id").asText(null);
-                if (phoneNumberId == null || !value.path("calls").isArray()) {
+                if (phoneNumberId == null || (!value.path("calls").isArray() && !value.path("statuses").isArray())) {
                     continue;
                 }
                 boolean ours = numbers.findById(new ChannelNumberId(PROVIDER, phoneNumberId))
@@ -104,6 +104,16 @@ public class WhatsAppWebhookController {
                         calls.onWebhook(call, value, phoneNumberId);
                     } catch (RuntimeException e) {
                         log.warn("WhatsApp call event not applied at once, the job will retry: {}", e.getMessage());
+                    }
+                }
+                for (JsonNode status : value.path("statuses")) {
+                    if (!"call".equals(status.path("type").asText(""))) {
+                        continue; // message statuses wait for the job
+                    }
+                    try {
+                        calls.onStatus(status);
+                    } catch (RuntimeException e) {
+                        log.warn("WhatsApp call status not applied at once, the job will retry: {}", e.getMessage());
                     }
                 }
             }

@@ -1,8 +1,11 @@
 package com.kvs.crm.config;
 
 import com.kvs.core.config.security.JwtAuthenticationEntryPoint;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.kvs.core.config.security.JwtAuthenticationFilter;
+import com.kvs.crm.auth.service.SessionGuard;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.boot.actuate.autoconfigure.security.servlet.EndpointRequest;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
@@ -27,11 +30,16 @@ public class WebSecurityConfig {
 
     private final JwtAuthenticationFilter jwtAuthenticationFilter;
     private final JwtAuthenticationEntryPoint jwtAuthenticationEntryPoint;
+    private final JdbcTemplate jdbc;
+    private final ObjectMapper json;
 
     public WebSecurityConfig(JwtAuthenticationFilter jwtAuthenticationFilter,
-                             JwtAuthenticationEntryPoint jwtAuthenticationEntryPoint) {
+                             JwtAuthenticationEntryPoint jwtAuthenticationEntryPoint,
+                             JdbcTemplate jdbc, ObjectMapper json) {
         this.jwtAuthenticationFilter = jwtAuthenticationFilter;
         this.jwtAuthenticationEntryPoint = jwtAuthenticationEntryPoint;
+        this.jdbc = jdbc;
+        this.json = json;
         log.info("WebSecurityConfig initialized for crmservice");
     }
 
@@ -56,7 +64,8 @@ public class WebSecurityConfig {
                         .requestMatchers("/api/v1/auth/login", "/api/v1/public/webhooks/**")
                         .permitAll()
                         .anyRequest().authenticated())
-                .addFilterBefore(jwtAuthenticationFilter, UsernamePasswordAuthenticationFilter.class);
+                .addFilterBefore(jwtAuthenticationFilter, UsernamePasswordAuthenticationFilter.class)
+                .addFilterAfter(new SessionGuard(jdbc, json), UsernamePasswordAuthenticationFilter.class);
 
         return http.build();
     }

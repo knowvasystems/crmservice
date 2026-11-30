@@ -51,7 +51,7 @@ class RepSettingsIT {
     }
 
     private UUID newRep() {
-        return TenantContext.callAs(TENANT, () -> users.createRep(MANAGER_USER, "Settings Rep", EMAIL, null, "a-password-1", 20, 5, "1.00"));
+        return TenantContext.callAs(TENANT, () -> users.addUser(MANAGER_USER, "Settings Rep", EMAIL, null, "REP", 20, 5, "1.00", null).userId());
     }
 
     private UUID newSkill() {
