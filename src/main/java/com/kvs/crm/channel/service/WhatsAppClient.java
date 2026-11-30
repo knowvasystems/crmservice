@@ -92,6 +92,34 @@ public class WhatsAppClient {
                 "template", template));
     }
 
+    /**
+     * Sends an authentication template (a one-time code, plan 12 Phase 3). The code is the body parameter. With a copy-code
+     * button, the same code goes on the button too, as Meta's sample for copy-code templates does. With a one-tap autofill
+     * button, pass copyCodeButton false.
+     */
+    public String sendAuthenticationTemplate(String phoneNumberId, String to, String name, String language, String code,
+                                             boolean copyCodeButton) {
+        List<Map<String, Object>> components = new java.util.ArrayList<>();
+        components.add(Map.of(
+                "type", "body",
+                "parameters", List.of(Map.of("type", "text", "text", code))));
+        if (copyCodeButton) {
+            components.add(Map.of(
+                    "type", "button",
+                    "sub_type", "url",
+                    "index", "0",
+                    "parameters", List.of(Map.of("type", "text", "text", code))));
+        }
+        return send(phoneNumberId, Map.of(
+                "messaging_product", "whatsapp",
+                "to", to,
+                "type", "template",
+                "template", Map.of(
+                        "name", name,
+                        "language", Map.of("code", language),
+                        "components", components)));
+    }
+
     private String send(String phoneNumberId, Map<String, Object> payload) {
         String accessToken = settings.accessToken(phoneNumberId);
         if (accessToken.isBlank()) {

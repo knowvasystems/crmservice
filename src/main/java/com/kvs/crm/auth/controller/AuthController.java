@@ -1,6 +1,7 @@
 package com.kvs.crm.auth.controller;
 
 import com.kvs.crm.auth.service.AuthService;
+import com.kvs.crm.auth.service.PasswordRecoveryService;
 import com.kvs.crm.auth.service.UserDirectory.UserRef;
 import com.kvs.crm.web.CurrentUser;
 import org.springframework.http.ResponseEntity;
@@ -21,12 +22,40 @@ public class AuthController {
     public record LoginRequest(String email, String password) {
     }
 
+    public record RecoveryRequest(String identifier) {
+    }
+
+    public record RecoveryConfirm(String identifier, String otp, String newPassword) {
+    }
+
     private final AuthService auth;
+    private final PasswordRecoveryService recovery;
     private final CurrentUser currentUser;
 
-    public AuthController(AuthService auth, CurrentUser currentUser) {
+    public AuthController(AuthService auth, PasswordRecoveryService recovery, CurrentUser currentUser) {
         this.auth = auth;
+        this.recovery = recovery;
         this.currentUser = currentUser;
+    }
+
+    /**
+     * Public (plan 12, Phase 3): sends a 6-digit code on WhatsApp to the account's phone. The same answer whether or not an
+     * account matches.
+     */
+    @PostMapping("/password-recovery/request")
+    public ResponseEntity<Map<String, String>> requestRecoveryCode(@RequestBody(required = false) RecoveryRequest body) {
+        recovery.request(body == null ? null : body.identifier());
+        return ResponseEntity.accepted().body(Map.of("message", PasswordRecoveryService.REQUEST_ANSWER));
+    }
+
+    /** Public: the code and a new password. Ends the user's other sessions. */
+    @PostMapping("/password-recovery/confirm")
+    public ResponseEntity<Void> confirmRecovery(@RequestBody(required = false) RecoveryConfirm body) {
+        if (body == null) {
+            return ResponseEntity.badRequest().build();
+        }
+        recovery.confirm(body.identifier(), body.otp(), body.newPassword());
+        return ResponseEntity.noContent().build();
     }
 
     /** Public: email and password in, a 30-minute token out */

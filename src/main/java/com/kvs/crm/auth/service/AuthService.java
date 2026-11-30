@@ -16,6 +16,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 
@@ -86,6 +87,30 @@ public class AuthService {
         limiter.clear(key);
         jdbc.update("UPDATE common.users SET last_login_at = now() WHERE id = ?", account.id());
         return issue(account);
+    }
+
+    /** What forgot-password needs of an account: its id, tenant, the phone's digits (empty when none) and whether it is active */
+    public record Recovery(UUID id, String tenantId, String phone, boolean active) {
+    }
+
+    /** The account a sign-in name (email or phone) points to, for forgot-password. Empty when none matches. */
+    public Optional<Recovery> findForRecovery(String identifier) {
+        String key = identifier == null ? "" : identifier.trim().toLowerCase();
+        if (key.isBlank()) {
+            return Optional.empty();
+        }
+        Account account = accountByIdentifier(key);
+        if (account == null) {
+            return Optional.empty();
+        }
+        String phone = jdbc.queryForObject("SELECT phone_e164 FROM common.users WHERE id = ?", String.class, account.id());
+        String digits = phone == null ? "" : phone.replaceAll("\\D", "");
+        return Optional.of(new Recovery(account.id(), account.tenantId(), digits, account.active()));
+    }
+
+    /** A password reset ends a sign-in lock on the same name: the user has proved who they are */
+    public void clearSignInLock(String identifier) {
+        limiter.clear(identifier == null ? "" : identifier.trim().toLowerCase());
     }
 
     /** A fresh token for the signed-in user. The user must still be active. */

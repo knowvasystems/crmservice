@@ -61,7 +61,7 @@ public class WebSecurityConfig {
                 .authorizeHttpRequests(auth -> auth
                         .requestMatchers(EndpointRequest.to("health"))
                         .permitAll()
-                        .requestMatchers("/api/v1/auth/login", "/api/v1/public/webhooks/**")
+                        .requestMatchers("/api/v1/auth/login", "/api/v1/auth/password-recovery/*", "/api/v1/public/webhooks/**")
                         .permitAll()
                         .anyRequest().authenticated())
                 .addFilterBefore(jwtAuthenticationFilter, UsernamePasswordAuthenticationFilter.class)

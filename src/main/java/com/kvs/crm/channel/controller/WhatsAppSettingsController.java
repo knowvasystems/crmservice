@@ -1,5 +1,6 @@
 package com.kvs.crm.channel.controller;
 
+import com.fasterxml.jackson.annotation.JsonProperty;
 import com.kvs.crm.auth.service.UserDirectory.UserRef;
 import com.kvs.crm.channel.service.MetaCallException;
 import com.kvs.crm.channel.service.MetaError;
@@ -44,7 +45,10 @@ public class WhatsAppSettingsController {
     }
 
     /** The body of a number save. toString hides the token and the PIN. */
-    public record NumberSaveBody(String phoneNumberId, String wabaId, String accessToken, String pin, String label) {
+    public record NumberSaveBody(String phoneNumberId, String wabaId, String accessToken,
+                                 // WRITE_ONLY: read from the request, never written out, so the request log (which serializes the
+                                 // arguments) cannot show it. The shared log masker does not know the name "pin".
+                                 @JsonProperty(access = JsonProperty.Access.WRITE_ONLY) String pin, String label) {
         @Override
         public String toString() {
             return "NumberSaveBody[phoneNumberId=" + phoneNumberId + ", wabaId=" + wabaId + ", accessToken=***, pin=***, label=" + label + "]";
