@@ -50,7 +50,8 @@ class UserAdminIT {
     }
 
     private static UserRef adminUser(JdbcTemplate jdbc) {
-        return new UserRef(jdbc.queryForObject("SELECT id FROM common.users WHERE role = 'ADMIN' AND tenant_id = ? LIMIT 1", UUID.class, TENANT), "ADMIN");
+        return new UserRef(jdbc.queryForObject("SELECT id FROM common.users WHERE role = 'ADMIN' AND tenant_id = ? "
+                + "AND email NOT LIKE 'new-%@acme.example.test' ORDER BY created_at, id LIMIT 1", UUID.class, TENANT), "ADMIN");
     }
 
     private NewUser addUser(UserRef caller, String email, String role, List<UUID> branches) {

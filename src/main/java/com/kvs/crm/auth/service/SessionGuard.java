@@ -24,7 +24,8 @@ import java.util.Map;
 public class SessionGuard extends OncePerRequestFilter {
 
     /** Calls a user may make while they still have a temporary password */
-    private static final List<String> WHILE_CHANGING = List.of("/api/v1/auth/password", "/api/v1/auth/me", "/api/v1/auth/refresh");
+    private static final List<String> WHILE_CHANGING = List.of("/api/v1/auth/password", "/api/v1/auth/me", "/api/v1/auth/refresh",
+            "/api/v1/auth/theme");
 
     private record Row(int tokenVersion, boolean active, boolean mustChange) {
     }

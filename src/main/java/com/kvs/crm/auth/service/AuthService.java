@@ -16,6 +16,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -34,11 +35,14 @@ public class AuthService {
     }
 
     private record Account(UUID id, String name, String email, String role, String tenantId, String passwordHash, boolean active,
-                           boolean hasPhoto, boolean mustChange, Instant tempExpires, int tokenVersion) {
+                           boolean hasPhoto, boolean mustChange, Instant tempExpires, int tokenVersion, String theme) {
     }
 
+    /** The web app's themes (docs/plans/13-themes.md). "system" follows the device. */
+    public static final Set<String> THEMES = Set.of("system", "indigo", "teal", "cosmic-light");
+
     private static final String COLUMNS = "id, name, email, role, tenant_id, password_hash, active, photo_key IS NOT NULL AS has_photo, "
-            + "must_change_password, temp_password_expires_at, token_version";
+            + "must_change_password, temp_password_expires_at, token_version, theme";
 
     private final JdbcTemplate jdbc;
     private final JwtTokenService tokens;
@@ -98,6 +102,14 @@ public class AuthService {
         return profile(account);
     }
 
+    /** Saves the caller's own theme. Allowed while a temporary password must still be changed. */
+    public void setTheme(UserRef caller, String theme) {
+        if (theme == null || !THEMES.contains(theme)) {
+            throw ApiException.badRequest("unknown_theme", "Pick one of: " + String.join(", ", THEMES.stream().sorted().toList()));
+        }
+        jdbc.update("UPDATE common.users SET theme = ? WHERE id = ?", theme, caller.id());
+    }
+
     private Session issue(Account account) {
         Instant expires = clock.instant().plus(TOKEN_TTL);
         Map<String, Object> claims = Map.of(
@@ -117,7 +129,8 @@ public class AuthService {
                 "role", account.role(),
                 "tenantId", account.tenantId(),
                 "photo", account.hasPhoto(),
-                "mustChangePassword", account.mustChange());
+                "mustChangePassword", account.mustChange(),
+                "theme", account.theme());
     }
 
     private Account accountByEmail(String lowerEmail) {
@@ -145,6 +158,7 @@ public class AuthService {
                 rs.getBoolean("has_photo"),
                 rs.getBoolean("must_change_password"),
                 expires == null ? null : expires.toInstant(),
-                rs.getInt("token_version"));
+                rs.getInt("token_version"),
+                rs.getString("theme"));
     }
 }

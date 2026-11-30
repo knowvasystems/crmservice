@@ -6,6 +6,7 @@ import com.kvs.crm.web.CurrentUser;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
@@ -56,5 +57,15 @@ public class AuthController {
     public ResponseEntity<Object> me(Principal principal) {
         UserRef caller = currentUser.require(principal);
         return ResponseEntity.ok(auth.me(caller));
+    }
+
+    public record ThemeRequest(String theme) {
+    }
+
+    /** Your own theme (docs/plans/13-themes.md): system, indigo, teal or forest */
+    @PutMapping("/theme")
+    public ResponseEntity<Void> theme(@RequestBody ThemeRequest body, Principal principal) {
+        auth.setTheme(currentUser.require(principal), body == null ? null : body.theme());
+        return ResponseEntity.noContent().build();
     }
 }
