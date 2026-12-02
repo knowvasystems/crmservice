@@ -4,6 +4,7 @@ import com.kvs.crm.inbox.service.OutboundMessageService;
 import com.kvs.crm.inbox.service.OutboundMessageService.Caller;
 import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
@@ -42,13 +43,47 @@ public class ConversationController {
         if (request == null || request.text() == null || request.text().isBlank()) {
             return ResponseEntity.badRequest().body(Map.of("error", "text_required"));
         }
+        return send(principal, caller -> outbound.sendText(id, caller, request.text()));
+    }
+
+    public record SendTemplateRequest(UUID templateId) {
+    }
+
+    /** The approved templates for this conversation, with the exact text the customer would read */
+    @GetMapping("/{id}/templates")
+    public ResponseEntity<Object> templates(@PathVariable UUID id, Principal principal) {
         Caller caller = caller(principal);
         if (caller == null) {
             return ResponseEntity.status(403).body(Map.of("error", "unknown_user"));
         }
         try {
-            UUID messageId = outbound.sendText(id, caller, request.text());
+            return ResponseEntity.ok(outbound.templates(id, caller));
+        } catch (OutboundMessageService.ConversationNotFoundException e) {
+            return ResponseEntity.status(404).body(Map.of("error", "conversation_not_found"));
+        } catch (OutboundMessageService.NotAssignedException e) {
+            return ResponseEntity.status(403).body(Map.of("error", "not_assigned_to_you"));
+        }
+    }
+
+    /** Sends one approved template by its id. Allowed outside the 24-hour window. */
+    @PostMapping("/{id}/templates")
+    public ResponseEntity<Object> sendTemplate(@PathVariable UUID id, @RequestBody SendTemplateRequest request, Principal principal) {
+        if (request == null || request.templateId() == null) {
+            return ResponseEntity.badRequest().body(Map.of("error", "template_required"));
+        }
+        return send(principal, caller -> outbound.sendTemplate(id, caller, request.templateId()));
+    }
+
+    private ResponseEntity<Object> send(Principal principal, java.util.function.Function<Caller, UUID> action) {
+        Caller caller = caller(principal);
+        if (caller == null) {
+            return ResponseEntity.status(403).body(Map.of("error", "unknown_user"));
+        }
+        try {
+            UUID messageId = action.apply(caller);
             return ResponseEntity.status(201).body(Map.of("messageId", messageId));
+        } catch (OutboundMessageService.UnknownTemplateException e) {
+            return ResponseEntity.badRequest().body(Map.of("error", "unknown_template", "message", "That template is not approved."));
         } catch (OutboundMessageService.ConversationNotFoundException e) {
             return ResponseEntity.status(404).body(Map.of("error", "conversation_not_found"));
         } catch (OutboundMessageService.NotAssignedException e) {

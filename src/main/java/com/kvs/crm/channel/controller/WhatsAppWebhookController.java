@@ -8,6 +8,7 @@ import com.kvs.crm.channel.entity.ChannelNumberId;
 import com.kvs.crm.channel.job.WhatsAppInboundJob;
 import com.kvs.crm.channel.repo.ChannelNumberRepository;
 import com.kvs.crm.channel.service.SignatureVerifier;
+import com.kvs.crm.channel.service.TemplateService;
 import com.kvs.crm.channel.service.WebhookIntake;
 import com.kvs.crm.inbox.service.WhatsAppCallService;
 import lombok.extern.slf4j.Slf4j;
@@ -36,20 +37,24 @@ public class WhatsAppWebhookController {
 
     public static final String PATH = "/api/v1/public/webhooks/whatsapp";
     static final String PROVIDER = "WHATSAPP";
+    static final String TEMPLATE_STATUS = "message_template_status_update";
 
     private final SignatureVerifier signatures;
     private final ChannelNumberRepository numbers;
     private final WebhookIntake intake;
     private final ObjectMapper json;
     private final WhatsAppCallService calls;
+    private final TemplateService templates;
 
     public WhatsAppWebhookController(SignatureVerifier signatures, ChannelNumberRepository numbers,
-                                     WebhookIntake intake, ObjectMapper json, WhatsAppCallService calls) {
+                                     WebhookIntake intake, ObjectMapper json, WhatsAppCallService calls,
+                                     TemplateService templates) {
         this.signatures = signatures;
         this.numbers = numbers;
         this.intake = intake;
         this.json = json;
         this.calls = calls;
+        this.templates = templates;
     }
 
     @GetMapping(produces = MediaType.TEXT_PLAIN_VALUE)
@@ -125,6 +130,11 @@ public class WhatsAppWebhookController {
         Set<String> tenants = new LinkedHashSet<>();
         for (JsonNode entry : root.path("entry")) {
             for (JsonNode change : entry.path("changes")) {
+                if (TEMPLATE_STATUS.equals(change.path("field").asText(""))) {
+                    // A template status names its WhatsApp Business Account (the entry id), not a phone number
+                    templates.tenantForWaba(entry.path("id").asText("")).ifPresent(tenants::add);
+                    continue;
+                }
                 String phoneNumberId = change.path("value").path("metadata").path("phone_number_id").asText(null);
                 if (phoneNumberId == null) {
                     continue;

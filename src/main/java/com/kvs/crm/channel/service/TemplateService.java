@@ -1,0 +1,507 @@
+package com.kvs.crm.channel.service;
+
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.kvs.core.tenancy.TenantContext;
+import com.kvs.crm.auth.service.LeadAccess;
+import com.kvs.crm.auth.service.UserDirectory.UserRef;
+import com.kvs.crm.web.ApiException;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Service;
+
+import java.sql.Timestamp;
+import java.time.Clock;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.TreeSet;
+import java.util.UUID;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/**
+ * WhatsApp message templates (docs/plans/14-whatsapp-templates.md). Admins write and submit them; managers read them.
+ * Meta approves them; the status comes back by webhook and by a sync. Only approved, enabled templates whose variables
+ * are all set can be sent to a customer. Each variable is filled by the server from the lead, never typed by a rep.
+ */
+@Service
+public class TemplateService {
+
+    /** Where a variable's value comes from. FREE_TEXT is not offered (plan 14, decision 2). */
+    public static final Set<String> SOURCES = Set.of("CUSTOMER_FIRST_NAME", "PRODUCT", "DOCTOR", "REP_FIRST_NAME", "BUSINESS_NAME");
+    static final Pattern PLACEHOLDER = Pattern.compile("\\{\\{(\\d+)}}");
+    static final Pattern NAME = Pattern.compile("^[a-z0-9_]+$");
+    static final Set<String> LANGUAGES = Set.of("en", "hi");
+
+    /** A variable: {{index}} in the body, its source, and the example Meta needs to review it */
+    public record Variable(int index, String source, String example) {
+    }
+
+    /** One template as the app shows it */
+    public record Template(UUID id, String wabaId, String metaId, String name, String language, String category,
+                           String headerText, String body, String footerText, List<Variable> variables, String status,
+                           String rejectedReason, boolean enabled, Instant syncedAt) {
+
+        /** Every {{n}} in the body has a variable, so the message can be filled in */
+        public boolean complete() {
+            return variables.size() == placeholders(body).size();
+        }
+    }
+
+    /** What the editor saves */
+    public record TemplateRequest(String name, String language, String headerText, String body, String footerText,
+                                  List<Variable> variables, String category) {
+    }
+
+    /** The categories the app writes. Meta's AUTHENTICATION templates are not kept here. */
+    static final Set<String> CATEGORIES = Set.of("UTILITY", "MARKETING");
+
+    /** The sender for a WABA: any number of the account (its token is used) */
+    record Sender(String phoneNumberId, String wabaId) {
+    }
+
+    private final JdbcTemplate jdbc;
+    private final LeadAccess access;
+    private final MetaGraph graph;
+    private final ChannelSettings settings;
+    private final ObjectMapper json;
+    private final Clock clock;
+
+    public TemplateService(JdbcTemplate jdbc, LeadAccess access, MetaGraph graph, ChannelSettings settings, ObjectMapper json,
+                           Clock clock) {
+        this.jdbc = jdbc;
+        this.access = access;
+        this.graph = graph;
+        this.settings = settings;
+        this.json = json;
+        this.clock = clock;
+    }
+
+    private static final String COLUMNS = "id, waba_id, meta_id, name, language, category, header_text, body, footer_text, "
+            + "variables::text AS variables, status, rejected_reason, enabled, synced_at";
+
+    // ---- Reading ----
+
+    /** Every template of the tenant, for the Templates page. Managers and admins. */
+    public List<Template> list(UserRef caller) {
+        access.requireManager(caller);
+        return jdbc.query("SELECT " + COLUMNS + " FROM whatsapp_template ORDER BY status, name, language", (rs, i) -> read(rs));
+    }
+
+    /** The approved, enabled templates of one WABA whose variables are complete: what the send pop-up offers */
+    public List<Template> approvedFor(String wabaId) {
+        return jdbc.query("SELECT " + COLUMNS + " FROM whatsapp_template WHERE waba_id = ? AND status = 'APPROVED' AND enabled "
+                + "ORDER BY name, language", (rs, i) -> read(rs), wabaId).stream().filter(Template::complete).toList();
+    }
+
+    /** One approved, enabled template by id, or empty when it is not sendable */
+    public Optional<Template> sendable(UUID id, String wabaId) {
+        return jdbc.query("SELECT " + COLUMNS + " FROM whatsapp_template WHERE id = ?", (rs, i) -> read(rs), id).stream()
+                .filter(t -> t.wabaId().equals(wabaId) && "APPROVED".equals(t.status()) && t.enabled() && t.complete())
+                .findFirst();
+    }
+
+    /** The message as the customer reads it, and the values for Meta in variable order */
+    public record Filled(List<String> params, String preview) {
+    }
+
+    /**
+     * Fills the variables from the lead's values, keyed by source. A missing value falls back to a neutral word, so a
+     * message never goes out with a blank where a name should be.
+     */
+    public Filled fill(Template t, Map<String, String> sources) {
+        List<String> params = new ArrayList<>();
+        String preview = t.body();
+        for (Variable v : t.variables().stream().sorted(java.util.Comparator.comparingInt(Variable::index)).toList()) {
+            String value = sources.get(v.source());
+            if (value == null || value.isBlank()) {
+                value = fallback(v.source());
+            }
+            params.add(value);
+            preview = preview.replace("{{" + v.index() + "}}", value);
+        }
+        return new Filled(params, preview);
+    }
+
+    static String fallback(String source) {
+        return switch (source) {
+            case "CUSTOMER_FIRST_NAME" -> "there";
+            case "PRODUCT" -> "our services";
+            case "DOCTOR" -> "our doctor";
+            case "REP_FIRST_NAME" -> "our team";
+            default -> "us";
+        };
+    }
+
+    /** The WABA of a sending number, or null when the number is not saved */
+    public String wabaOf(String phoneNumberId) {
+        List<String> rows = jdbc.queryForList("SELECT waba_id FROM whatsapp_config WHERE phone_number_id = ?", String.class, phoneNumberId);
+        return rows.isEmpty() ? null : rows.get(0);
+    }
+
+    // ---- Writing (admins) ----
+
+    /** Saves a new draft (id null) or changes a draft or rejected template. Approved or pending ones are not edited here. */
+    public Template save(UserRef caller, UUID id, TemplateRequest request) {
+        access.requireAdmin(caller);
+        Sender sender = defaultSender().orElseThrow(() -> ApiException.badRequest("no_number",
+                "Connect a WhatsApp number in Settings first. Templates belong to its WhatsApp Business Account."));
+        List<Variable> variables = validate(request);
+        String category = categoryOf(request.category());
+        String variablesJson = toJson(variables);
+        Timestamp now = Timestamp.from(clock.instant());
+        if (id == null) {
+            try {
+                UUID created = jdbc.queryForObject(
+                        "INSERT INTO whatsapp_template (tenant_id, waba_id, name, language, category, header_text, body, footer_text, variables, "
+                                + "created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, CAST(? AS jsonb), ?, ?, ?) RETURNING id",
+                        UUID.class, tenant(), sender.wabaId(), request.name(), request.language(), category,
+                        blankToNull(request.headerText()), request.body(), blankToNull(request.footerText()), variablesJson,
+                        caller.id(), now, now);
+                return get(created);
+            } catch (org.springframework.dao.DuplicateKeyException e) {
+                throw ApiException.conflict("template_exists", "A template with this name and language already exists");
+            }
+        }
+        Template current = get(id);
+        if (!"DRAFT".equals(current.status()) && !"REJECTED".equals(current.status())) {
+            throw ApiException.conflict("not_editable", "Only a draft or a rejected template can be changed");
+        }
+        // A changed rejected template goes back to draft: it must be submitted again
+        try {
+            jdbc.update("UPDATE whatsapp_template SET name = ?, language = ?, category = ?, header_text = ?, body = ?, footer_text = ?, "
+                            + "variables = CAST(? AS jsonb), status = 'DRAFT', rejected_reason = NULL, updated_at = ? WHERE id = ?",
+                    request.name(), request.language(), category, blankToNull(request.headerText()), request.body(),
+                    blankToNull(request.footerText()), variablesJson, now, id);
+        } catch (org.springframework.dao.DuplicateKeyException e) {
+            throw ApiException.conflict("template_exists", "A template with this name and language already exists");
+        }
+        return get(id);
+    }
+
+    /**
+     * Sends the template to Meta for review. A new one is created; a rejected one that already has a Meta id is edited and
+     * submitted again. Status becomes PENDING until Meta decides.
+     */
+    public Template submit(UserRef caller, UUID id) {
+        access.requireAdmin(caller);
+        Template t = get(id);
+        if (!"DRAFT".equals(t.status()) && !"REJECTED".equals(t.status())) {
+            throw ApiException.conflict("not_submittable", "This template is already with Meta or approved");
+        }
+        if (!t.complete()) {
+            throw ApiException.badRequest("variables_missing", "Set every variable before you submit");
+        }
+        Sender sender = senderFor(t.wabaId()).orElseThrow(() -> ApiException.badRequest("no_number",
+                "The number for this template's WhatsApp account is not saved any more"));
+        String token = tokenFor(sender);
+        List<Map<String, Object>> components = components(t);
+        String metaId;
+        if (t.metaId() != null && "REJECTED".equals(t.status())) {
+            graph.editTemplate("template_submit", token, t.metaId(), Map.of("components", components));
+            metaId = t.metaId();
+        } else {
+            metaId = graph.createTemplate("template_submit", token, t.wabaId(), Map.of(
+                    "name", t.name(), "language", t.language(), "category", t.category(), "components", components));
+        }
+        if (metaId == null || metaId.isBlank()) {
+            throw ApiException.badRequest("meta_no_id", "Meta accepted the template without an id. Try again, or check it in WhatsApp Manager.");
+        }
+        jdbc.update("UPDATE whatsapp_template SET meta_id = ?, status = 'PENDING', rejected_reason = NULL, synced_at = ?, updated_at = ? "
+                + "WHERE id = ?", metaId, Timestamp.from(clock.instant()), Timestamp.from(clock.instant()), id);
+        return get(id);
+    }
+
+    /** Shows or hides an approved template in the send pop-up. Only an approved, complete template can be shown. */
+    public Template enable(UserRef caller, UUID id, boolean on) {
+        access.requireAdmin(caller);
+        Template t = get(id);
+        if (on && !"APPROVED".equals(t.status())) {
+            throw ApiException.conflict("not_approved", "Only an approved template can be shown to reps");
+        }
+        if (on && !t.complete()) {
+            throw ApiException.badRequest("variables_missing", "Set every variable before you show it to reps");
+        }
+        jdbc.update("UPDATE whatsapp_template SET enabled = ?, updated_at = ? WHERE id = ?", on, Timestamp.from(clock.instant()), id);
+        return get(id);
+    }
+
+    /**
+     * Deletes the template here and in Meta. Meta deletes every language with this name, so the other languages are
+     * unlinked and become drafts here (a sync would show them again).
+     */
+    public void delete(UserRef caller, UUID id) {
+        access.requireAdmin(caller);
+        Template t = get(id);
+        if (t.metaId() != null) {
+            senderFor(t.wabaId()).ifPresent(s -> graph.deleteTemplate("template_delete", tokenFor(s), t.wabaId(), t.name()));
+            jdbc.update("UPDATE whatsapp_template SET meta_id = NULL, status = 'DRAFT', updated_at = ? "
+                    + "WHERE waba_id = ? AND name = ? AND id <> ?", Timestamp.from(clock.instant()), t.wabaId(), t.name(), id);
+        }
+        jdbc.update("DELETE FROM whatsapp_template WHERE id = ?", id);
+    }
+
+    // ---- Meta sync and webhook ----
+
+    /** Pulls every template of every WABA this tenant has a number on. Returns how many templates were seen. */
+    public int syncTenant() {
+        int seen = 0;
+        for (Sender sender : senders()) {
+            String token = tokenFor(sender);
+            if (token.isBlank()) {
+                continue;
+            }
+            jdbc.update("INSERT INTO common.waba_tenant (waba_id, tenant_id) VALUES (?, ?) ON CONFLICT (waba_id) DO NOTHING",
+                    sender.wabaId(), tenant());
+            Set<String> metaIds = new HashSet<>();
+            for (JsonNode t : graph.templates("template_sync", token, sender.wabaId())) {
+                upsertFromMeta(sender.wabaId(), t);
+                metaIds.add(t.path("id").asText());
+                seen++;
+            }
+            // A template that Meta no longer lists (deleted in WhatsApp Manager) becomes a draft here
+            for (Map<String, Object> row : jdbc.queryForList(
+                    "SELECT id, meta_id FROM whatsapp_template WHERE waba_id = ? AND meta_id IS NOT NULL", sender.wabaId())) {
+                if (!metaIds.contains(String.valueOf(row.get("meta_id")))) {
+                    jdbc.update("UPDATE whatsapp_template SET meta_id = NULL, status = 'DRAFT', enabled = false, updated_at = ? WHERE id = ?",
+                            Timestamp.from(clock.instant()), row.get("id"));
+                }
+            }
+        }
+        return seen;
+    }
+
+    /**
+     * A status change from Meta (message_template_status_update). The account id comes from the entry; the template is found
+     * by its Meta id. An unknown id is left for the next sync.
+     */
+    public void onWebhook(String wabaId, JsonNode value) {
+        String metaId = value.path("message_template_id").asText(null);
+        String status = mapStatus(value.path("event").asText(""));
+        if (metaId == null || status == null) {
+            return;
+        }
+        String reason = nullIfNone(value.path("reason").asText(null));
+        jdbc.update("UPDATE whatsapp_template SET status = ?, rejected_reason = ?, synced_at = ?, updated_at = ? "
+                + "WHERE meta_id = ? AND waba_id = ?", status, reason, Timestamp.from(clock.instant()),
+                Timestamp.from(clock.instant()), metaId, wabaId);
+    }
+
+    /** The tenant that owns a WhatsApp Business Account, for routing a status webhook. Common schema: no tenant needed. */
+    public Optional<String> tenantForWaba(String wabaId) {
+        List<String> rows = jdbc.queryForList("SELECT tenant_id FROM common.waba_tenant WHERE waba_id = ?", String.class, wabaId);
+        return rows.isEmpty() ? Optional.empty() : Optional.of(rows.get(0));
+    }
+
+    // ---- Helpers ----
+
+    /** The category the request asks for; a missing one is Utility, the cheaper default. */
+    static String categoryOf(String category) {
+        if (category == null || category.isBlank()) {
+            return "UTILITY";
+        }
+        String c = category.trim().toUpperCase();
+        if (!CATEGORIES.contains(c)) {
+            throw ApiException.badRequest("bad_category", "The category is Utility or Marketing");
+        }
+        return c;
+    }
+
+    /** Checks the request and returns its variables. Throws a bad-request error that names the problem. */
+    List<Variable> validate(TemplateRequest r) {
+        if (r.name() == null || r.name().length() > 512 || !NAME.matcher(r.name()).matches()) {
+            throw ApiException.badRequest("bad_name", "The name uses lowercase letters, digits and underscores only");
+        }
+        if (r.language() == null || !LANGUAGES.contains(r.language())) {
+            throw ApiException.badRequest("bad_language", "The language is English (en) or Hindi (hi)");
+        }
+        if (r.body() == null || r.body().isBlank() || r.body().length() > 1024) {
+            throw ApiException.badRequest("bad_body", "The body is required and at most 1024 characters");
+        }
+        if (r.headerText() != null && r.headerText().length() > 60) {
+            throw ApiException.badRequest("bad_header", "The header is at most 60 characters");
+        }
+        if (r.footerText() != null && r.footerText().length() > 60) {
+            throw ApiException.badRequest("bad_footer", "The footer is at most 60 characters");
+        }
+        Set<Integer> needed = placeholders(r.body());
+        List<Variable> vars = r.variables() == null ? List.of() : r.variables();
+        if (vars.size() != needed.size()) {
+            throw ApiException.badRequest("variables_mismatch", "Each {{n}} in the body needs one variable");
+        }
+        Set<Integer> given = new TreeSet<>();
+        for (Variable v : vars) {
+            if (v.source() == null || !SOURCES.contains(v.source())) {
+                throw ApiException.badRequest("bad_source", "Each variable comes from a lead field: customer name, product, doctor, your name or the business name");
+            }
+            if (v.example() == null || v.example().isBlank() || v.example().length() > 60) {
+                throw ApiException.badRequest("bad_example", "Each variable needs an example of up to 60 characters for Meta");
+            }
+            given.add(v.index());
+        }
+        if (!given.equals(needed)) {
+            throw ApiException.badRequest("variables_mismatch", "The variables must match the {{n}} in the body");
+        }
+        return vars.stream().sorted(java.util.Comparator.comparingInt(Variable::index)).toList();
+    }
+
+    /** The distinct {{n}} numbers in a text, in order */
+    static Set<Integer> placeholders(String text) {
+        Set<Integer> out = new TreeSet<>();
+        if (text == null) {
+            return out;
+        }
+        Matcher m = PLACEHOLDER.matcher(text);
+        while (m.find()) {
+            out.add(Integer.parseInt(m.group(1)));
+        }
+        return out;
+    }
+
+    /** The Meta components: optional header, body (with examples for review), optional footer */
+    List<Map<String, Object>> components(Template t) {
+        List<Map<String, Object>> components = new ArrayList<>();
+        if (t.headerText() != null) {
+            components.add(Map.of("type", "HEADER", "format", "TEXT", "text", t.headerText()));
+        }
+        Map<String, Object> body = new HashMap<>();
+        body.put("type", "BODY");
+        body.put("text", t.body());
+        if (!t.variables().isEmpty()) {
+            body.put("example", Map.of("body_text", List.of(t.variables().stream().map(Variable::example).toList())));
+        }
+        components.add(body);
+        if (t.footerText() != null) {
+            components.add(Map.of("type", "FOOTER", "text", t.footerText()));
+        }
+        return components;
+    }
+
+    /** Meta's status word to ours, or null for a status we don't track (FLAGGED, IN_APPEAL and the like) */
+    static String mapStatus(String metaStatus) {
+        return switch (metaStatus == null ? "" : metaStatus.toUpperCase()) {
+            case "APPROVED", "PENDING", "REJECTED", "PAUSED", "DISABLED" -> metaStatus.toUpperCase();
+            default -> null;
+        };
+    }
+
+    private void upsertFromMeta(String wabaId, JsonNode t) {
+        String metaId = t.path("id").asText();
+        String name = t.path("name").asText();
+        // Meta says "en_US" or "hi_IN"; the table keeps "en" or "hi". Other languages are not kept.
+        String language = t.path("language").asText("en").toLowerCase();
+        language = language.length() >= 2 ? language.substring(0, 2) : language;
+        if (!LANGUAGES.contains(language)) {
+            return;
+        }
+        String category = t.path("category").asText("").toUpperCase();
+        if (!CATEGORIES.contains(category)) {
+            return;
+        }
+        String status = Optional.ofNullable(mapStatus(t.path("status").asText(""))).orElse("PENDING");
+        String reason = nullIfNone(t.path("rejected_reason").asText(null));
+        Timestamp now = Timestamp.from(clock.instant());
+        List<Map<String, Object>> existing = jdbc.queryForList(
+                "SELECT id FROM whatsapp_template WHERE meta_id = ? OR (waba_id = ? AND name = ? AND language = ?) LIMIT 1",
+                metaId, wabaId, name, language);
+        if (!existing.isEmpty()) {
+            jdbc.update("UPDATE whatsapp_template SET meta_id = ?, status = ?, category = ?, rejected_reason = ?, synced_at = ?, "
+                            + "updated_at = ? WHERE id = ?",
+                    metaId, status, category, reason, now, now, existing.get(0).get("id"));
+            return;
+        }
+        // Made in WhatsApp Manager: imported as a draft with no variables, so it is not offered until someone sets them
+        String body = "";
+        String header = null;
+        String footer = null;
+        for (JsonNode c : t.path("components")) {
+            switch (c.path("type").asText("").toUpperCase()) {
+                case "BODY" -> body = c.path("text").asText("");
+                case "HEADER" -> header = blankToNull(c.path("text").asText(null));
+                case "FOOTER" -> footer = blankToNull(c.path("text").asText(null));
+                default -> { }
+            }
+        }
+        if (body.isBlank()) {
+            return;
+        }
+        jdbc.update("INSERT INTO whatsapp_template (tenant_id, waba_id, meta_id, name, language, category, header_text, body, footer_text, "
+                        + "status, rejected_reason, enabled, synced_at, created_at, updated_at) "
+                        + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, false, ?, ?, ?)",
+                tenant(), wabaId, metaId, name, language, category, header, body, footer, status, reason, now, now, now);
+    }
+
+    private Template get(UUID id) {
+        List<Template> rows = jdbc.query("SELECT " + COLUMNS + " FROM whatsapp_template WHERE id = ?", (rs, i) -> read(rs), id);
+        if (rows.isEmpty()) {
+            throw ApiException.notFound();
+        }
+        return rows.get(0);
+    }
+
+    private Template read(java.sql.ResultSet rs) throws java.sql.SQLException {
+        Timestamp synced = rs.getTimestamp("synced_at");
+        return new Template(rs.getObject("id", UUID.class), rs.getString("waba_id"), rs.getString("meta_id"), rs.getString("name"),
+                rs.getString("language"), rs.getString("category"), rs.getString("header_text"), rs.getString("body"),
+                rs.getString("footer_text"), variables(rs.getString("variables")), rs.getString("status"),
+                rs.getString("rejected_reason"), rs.getBoolean("enabled"), synced == null ? null : synced.toInstant());
+    }
+
+    private List<Variable> variables(String text) {
+        try {
+            return text == null ? List.of() : json.readValue(text, new TypeReference<List<Variable>>() {
+            });
+        } catch (Exception e) {
+            return List.of();
+        }
+    }
+
+    private String toJson(List<Variable> variables) {
+        try {
+            return json.writeValueAsString(variables);
+        } catch (Exception e) {
+            throw new IllegalStateException("Could not store the variables");
+        }
+    }
+
+    /** The default number's WABA, the one a new template belongs to */
+    private Optional<Sender> defaultSender() {
+        return jdbc.query("SELECT phone_number_id, waba_id FROM whatsapp_config WHERE is_default LIMIT 1",
+                (rs, i) -> new Sender(rs.getString("phone_number_id"), rs.getString("waba_id"))).stream().findFirst();
+    }
+
+    /** A number of the given WABA, preferring the default one */
+    private Optional<Sender> senderFor(String wabaId) {
+        return jdbc.query("SELECT phone_number_id, waba_id FROM whatsapp_config WHERE waba_id = ? ORDER BY is_default DESC LIMIT 1",
+                (rs, i) -> new Sender(rs.getString("phone_number_id"), rs.getString("waba_id")), wabaId).stream().findFirst();
+    }
+
+    /** One sender per WABA of the tenant */
+    private List<Sender> senders() {
+        return jdbc.query("SELECT DISTINCT ON (waba_id) phone_number_id, waba_id FROM whatsapp_config ORDER BY waba_id, is_default DESC",
+                (rs, i) -> new Sender(rs.getString("phone_number_id"), rs.getString("waba_id")));
+    }
+
+    private String tokenFor(Sender sender) {
+        return settings.accessToken(sender.phoneNumberId());
+    }
+
+    private static String blankToNull(String s) {
+        return s == null || s.isBlank() ? null : s;
+    }
+
+    private static String nullIfNone(String s) {
+        return s == null || s.isBlank() || "NONE".equals(s) ? null : s;
+    }
+
+    private static String tenant() {
+        return TenantContext.current().orElseThrow(() -> new IllegalStateException("No tenant in context"));
+    }
+}

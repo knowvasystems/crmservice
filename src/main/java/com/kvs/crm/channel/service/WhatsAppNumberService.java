@@ -194,6 +194,8 @@ public class WhatsAppNumberService {
         tx.executeWithoutResult(status -> {
             jdbc.update("INSERT INTO common.channel_number (provider, external_id, tenant_id, label) VALUES (?, ?, ?, ?) "
                     + "ON CONFLICT (provider, external_id) DO UPDATE SET label = EXCLUDED.label", PROVIDER, pnid, tenant, info.verifiedName());
+            // The WABA belongs to this tenant, so a template status webhook for it can be routed before the first sync
+            jdbc.update("INSERT INTO common.waba_tenant (waba_id, tenant_id) VALUES (?, ?) ON CONFLICT (waba_id) DO NOTHING", waba, tenant);
             jdbc.update("INSERT INTO whatsapp_config (phone_number_id, label, is_default, waba_id, access_token_enc, display_phone, "
                             + "verified_name, registered_at, subscribed_apps_at, last_check_at, last_check_ok, last_error, updated_by, updated_at) "
                             + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CAST(? AS jsonb), ?, ?) "

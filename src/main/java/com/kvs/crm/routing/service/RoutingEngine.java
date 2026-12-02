@@ -12,6 +12,7 @@ import org.springframework.transaction.annotation.Transactional;
 import java.sql.Timestamp;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -51,8 +52,8 @@ public class RoutingEngine {
         jdbc.query("SELECT pg_advisory_xact_lock(hashtext(?))", rs -> null, "routing:" + tenant());
 
         Lead lead = jdbc.queryForObject(
-                "SELECT d.contact_id, d.conversation_id, d.assigned_to, d.first_response_at, d.product, c.language, d.branch_id "
-                        + "FROM deals d JOIN contacts c ON c.id = d.contact_id WHERE d.id = ?",
+                "SELECT d.contact_id, d.conversation_id, d.assigned_to, d.first_response_at, d.product, c.language, d.branch_id, "
+                        + "d.doctor_id FROM deals d JOIN contacts c ON c.id = d.contact_id WHERE d.id = ?",
                 (rs, i) -> new Lead(
                         dealId,
                         rs.getObject("contact_id", UUID.class),
@@ -61,7 +62,8 @@ public class RoutingEngine {
                         rs.getTimestamp("first_response_at") != null,
                         rs.getString("product"),
                         rs.getString("language"),
-                        rs.getObject("branch_id", UUID.class)),
+                        rs.getObject("branch_id", UUID.class),
+                        rs.getObject("doctor_id", UUID.class)),
                 dealId);
 
         // The pool is the lead's branch: its reps only
@@ -77,7 +79,17 @@ public class RoutingEngine {
             }
         }
 
-        Optional<RepLoad> chosen = RoutingPolicy.choose(snapshot, exclude, lead.language(), lead.product());
+        // A lead with a doctor goes first to that doctor's reps (rep_doctor); if none of them can take it, anyone may
+        Optional<RepLoad> chosen = Optional.empty();
+        if (lead.doctorId() != null) {
+            Set<UUID> linked = new HashSet<>(jdbc.queryForList(
+                    "SELECT user_id FROM rep_doctor WHERE doctor_id = ?", UUID.class, lead.doctorId()));
+            List<RepLoad> linkedReps = snapshot.stream().filter(r -> linked.contains(r.userId())).toList();
+            chosen = RoutingPolicy.choose(linkedReps, exclude, lead.language(), lead.product());
+        }
+        if (chosen.isEmpty()) {
+            chosen = RoutingPolicy.choose(snapshot, exclude, lead.language(), lead.product());
+        }
         return chosen.map(rep -> assign(lead, rep, reason, snapshot, now))
                 .orElseGet(() -> queue(lead, snapshot, now));
     }
@@ -165,7 +177,7 @@ public class RoutingEngine {
     }
 
     private record Lead(UUID dealId, UUID contactId, UUID conversationId, UUID assignedTo, boolean answered,
-                        String product, String language, UUID branchId) {
+                        String product, String language, UUID branchId, UUID doctorId) {
     }
     private static String tenant() {
         return TenantContext.current().orElseThrow(() -> new IllegalStateException("No tenant in context"));

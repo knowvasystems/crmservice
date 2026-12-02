@@ -47,6 +47,11 @@ class BotIT {
     void setUp() {
         cleanLeads(jdbc);
         jdbc.update("DELETE FROM " + SCHEMA + ".bot_session");
+        // The bot's questions go out from the tenant's default WhatsApp number (the client is mocked, so no token is needed)
+        jdbc.update("DELETE FROM " + SCHEMA + ".whatsapp_config");
+        jdbc.update("INSERT INTO " + SCHEMA + ".whatsapp_config (phone_number_id, waba_id, access_token_enc, is_default, updated_by) "
+                + "VALUES ('100000000000009', '200000000000009', 'unused-in-tests', true, "
+                + "(SELECT id FROM common.users WHERE email = 'admin@test'))");
         jdbc.update("INSERT INTO common.channel_number (provider, external_id, tenant_id, label) "
                 + "VALUES ('WHATSAPP', '1472233762638906', ?, 'test') ON CONFLICT DO NOTHING", TENANT);
         contact = contact(jdbc, "+919900000555", null);
@@ -118,6 +123,66 @@ class BotIT {
         assertThat(late).isEqualTo(1);
         assertThat(step()).isEqualTo("DONE");
         assertThat(owner()).isNotNull();
+    }
+
+    // ---- "Which doctor?" (after the product; the doctor's speciality is the product code) ----
+
+    private UUID doctor(String name, String speciality) {
+        return jdbc.queryForObject("INSERT INTO " + SCHEMA + ".doctor (tenant_id, name, speciality) VALUES (?, ?, ?) RETURNING id",
+                UUID.class, TENANT, name, speciality);
+    }
+
+    /** Removes the doctors of one test speciality, and the links to them, after the test */
+    private void dropDoctors(String speciality) {
+        jdbc.update("DELETE FROM " + SCHEMA + ".rep_doctor WHERE doctor_id IN (SELECT id FROM " + SCHEMA + ".doctor WHERE speciality = ?)",
+                speciality);
+        jdbc.update("UPDATE " + SCHEMA + ".deals SET doctor_id = NULL WHERE doctor_id IN (SELECT id FROM " + SCHEMA
+                + ".doctor WHERE speciality = ?)", speciality);
+        jdbc.update("DELETE FROM " + SCHEMA + ".doctor WHERE speciality = ?", speciality);
+    }
+
+    @Test
+    void theDoctorIsAskedAfterTheProductAndTheLeadGoesToTheDoctorsRep() {
+        String speciality = "test-doctor-speciality";
+        dropDoctors(speciality);
+        try {
+            when(whatsapp.sendList(anyString(), anyString(), anyString(), anyString(), anyList())).thenReturn("wamid.LST1", "wamid.LST2");
+            UUID anjali = doctor("Dr Test Anjali", speciality);
+            doctor("Dr Test Rakesh", speciality);
+            jdbc.update("INSERT INTO " + SCHEMA + ".rep_doctor (user_id, doctor_id, tenant_id) VALUES (?, ?, ?)", DIVYA, anjali, TENANT);
+            TenantContext.runAs(TENANT, () -> bot.start(contact, deal, conversation, NOW));
+            TenantContext.runAs(TENANT, () -> bot.onCustomerReply(contact, "lang:en", NOW));
+
+            TenantContext.runAs(TENANT, () -> bot.onCustomerReply(contact, "prod:" + speciality, NOW));
+            assertThat(step()).isEqualTo("ASK_DOCTOR");
+            verify(whatsapp, times(2)).sendList(anyString(), anyString(), anyString(), anyString(), anyList());
+
+            TenantContext.runAs(TENANT, () -> bot.onCustomerReply(contact, "doc:" + anjali, NOW));
+            assertThat(step()).isEqualTo("DONE");
+            assertThat(jdbc.queryForObject("SELECT doctor_id FROM " + SCHEMA + ".deals WHERE id = ?", UUID.class, deal)).isEqualTo(anjali);
+            assertThat(owner()).isEqualTo(DIVYA);
+        } finally {
+            dropDoctors(speciality);
+        }
+    }
+
+    @Test
+    void aSingleDoctorOfTheProductIsGivenWithoutAsking() {
+        String speciality = "test-single-doctor";
+        dropDoctors(speciality);
+        try {
+            UUID only = doctor("Dr Test Only", speciality);
+            TenantContext.runAs(TENANT, () -> bot.start(contact, deal, conversation, NOW));
+            TenantContext.runAs(TENANT, () -> bot.onCustomerReply(contact, "lang:en", NOW));
+
+            TenantContext.runAs(TENANT, () -> bot.onCustomerReply(contact, "prod:" + speciality, NOW));
+
+            assertThat(step()).isEqualTo("DONE");
+            assertThat(jdbc.queryForObject("SELECT doctor_id FROM " + SCHEMA + ".deals WHERE id = ?", UUID.class, deal)).isEqualTo(only);
+            verify(whatsapp, times(1)).sendList(anyString(), anyString(), anyString(), anyString(), anyList());
+        } finally {
+            dropDoctors(speciality);
+        }
     }
 
     // ---- "Which branch?" (numbers belong to the tenant, so the customer picks the branch) ----

@@ -46,6 +46,7 @@ class OutboundMessageIT {
     @BeforeEach
     void setUp() {
         cleanLeads(jdbc);
+        jdbc.update("DELETE FROM " + SCHEMA + ".whatsapp_template");
         com.kvs.crm.routing.RoutingFixtures.tenantNumber(jdbc, "1472233762638906", true);
         UUID contact = contact(jdbc, "+919900000777", "hi");
         conversation = jdbc.queryForObject(
@@ -98,6 +99,79 @@ class OutboundMessageIT {
     void aManagerCanReplyToAnyConversation() {
         UUID messageId = TENANT_CALL(() -> outbound.sendText(conversation, new Caller(MANAGER, "MANAGER"), "Hi from the manager"));
         assertThat(messageId).isNotNull();
+    }
+
+    // ---- Approved templates (outside the window) ----
+
+    @Test
+    void outsideTheWindowAnApprovedTemplateIsSentWithParamsFromTheLead() {
+        jdbc.update("UPDATE " + SCHEMA + ".conversations SET last_inbound_at = ?, phone_number_id = '1472233762638906' WHERE id = ?",
+                Timestamp.from(NOW.minus(Duration.ofHours(30))), conversation);
+        jdbc.update("UPDATE " + SCHEMA + ".contacts SET name = 'Asha Verma' WHERE id = (SELECT contact_id FROM " + SCHEMA
+                + ".conversations WHERE id = ?)", conversation);
+        template("follow_up_checkin", "APPROVED", true, "Hi {{1}}, just checking in on your {{2}} enquiry.",
+                "[{\"index\":1,\"source\":\"CUSTOMER_FIRST_NAME\",\"example\":\"Asha\"},"
+                        + "{\"index\":2,\"source\":\"PRODUCT\",\"example\":\"Ortho\"}]");
+        UUID missed = template("missed_call_callback", "APPROVED", true, "Hi {{1}}, sorry we missed your call.",
+                "[{\"index\":1,\"source\":\"CUSTOMER_FIRST_NAME\",\"example\":\"Asha\"}]");
+        when(whatsapp.sendTemplate(anyString(), anyString(), anyString(), anyString(), org.mockito.ArgumentMatchers.anyList()))
+                .thenReturn("wamid.TPL1");
+
+        var options = TENANT_CALL(() -> outbound.templates(conversation, new Caller(RAVI, "REP")));
+        assertThat(options).extracting(OutboundMessageService.TemplateOption::name)
+                .containsExactly("follow_up_checkin", "missed_call_callback");
+        assertThat(options.get(1).preview()).isEqualTo("Hi Asha, sorry we missed your call.");
+
+        UUID messageId = TENANT_CALL(() -> outbound.sendTemplate(conversation, new Caller(RAVI, "REP"), missed));
+
+        verify(whatsapp).sendTemplate(eq("1472233762638906"), eq("919900000777"), eq("missed_call_callback"), eq("en"),
+                eq(java.util.List.of("Asha")));
+        assertThat(jdbc.queryForObject("SELECT content_type || ':' || message_id FROM " + SCHEMA + ".messages WHERE id = ?",
+                String.class, messageId)).isEqualTo("template:wamid.TPL1");
+        assertThat(jdbc.queryForObject("SELECT template_name FROM " + SCHEMA + ".messages WHERE id = ?", String.class, messageId))
+                .isEqualTo("missed_call_callback");
+        assertThat(jdbc.queryForObject("SELECT first_response_at IS NOT NULL FROM " + SCHEMA + ".deals WHERE id = ?", Boolean.class, deal))
+                .isTrue();
+
+        // The send counts toward "most used" for the template it was sent with
+        var after = TENANT_CALL(() -> outbound.templates(conversation, new Caller(RAVI, "REP")));
+        assertThat(after).filteredOn(o -> o.name().equals("missed_call_callback"))
+                .extracting(OutboundMessageService.TemplateOption::sentLast30Days).containsExactly(1);
+        assertThat(after).filteredOn(o -> o.name().equals("follow_up_checkin"))
+                .extracting(OutboundMessageService.TemplateOption::sentLast30Days).containsExactly(0);
+    }
+
+    @Test
+    void pendingDisabledAndUnknownTemplatesAreNotOfferedOrSent() {
+        UUID pending = template("pending_one", "PENDING", false, "Hi {{1}}.",
+                "[{\"index\":1,\"source\":\"CUSTOMER_FIRST_NAME\",\"example\":\"Asha\"}]");
+        UUID hidden = template("hidden_one", "APPROVED", false, "Hi {{1}}.",
+                "[{\"index\":1,\"source\":\"CUSTOMER_FIRST_NAME\",\"example\":\"Asha\"}]");
+
+        assertThat(TENANT_CALL(() -> outbound.templates(conversation, new Caller(RAVI, "REP")))).isEmpty();
+        assertThatThrownBy(() -> TENANT_CALL(() -> outbound.sendTemplate(conversation, new Caller(RAVI, "REP"), pending)))
+                .isInstanceOf(OutboundMessageService.UnknownTemplateException.class);
+        assertThatThrownBy(() -> TENANT_CALL(() -> outbound.sendTemplate(conversation, new Caller(RAVI, "REP"), hidden)))
+                .isInstanceOf(OutboundMessageService.UnknownTemplateException.class);
+        assertThatThrownBy(() -> TENANT_CALL(() -> outbound.sendTemplate(conversation, new Caller(RAVI, "REP"), UUID.randomUUID())))
+                .isInstanceOf(OutboundMessageService.UnknownTemplateException.class);
+        verify(whatsapp, never()).sendTemplate(anyString(), anyString(), anyString(), anyString(), org.mockito.ArgumentMatchers.anyList());
+    }
+
+    @Test
+    void aRepWhoIsNotAssignedCannotSendATemplate() {
+        UUID approved = template("follow_up_checkin", "APPROVED", true, "Hi {{1}}.",
+                "[{\"index\":1,\"source\":\"CUSTOMER_FIRST_NAME\",\"example\":\"Asha\"}]");
+        assertThatThrownBy(() -> TENANT_CALL(() -> outbound.sendTemplate(conversation, new Caller(MEENA, "REP"), approved)))
+                .isInstanceOf(OutboundMessageService.NotAssignedException.class);
+    }
+
+    /** A template row of this tenant's WABA, as the sync or the editor would store it */
+    private UUID template(String name, String status, boolean enabled, String body, String variables) {
+        return jdbc.queryForObject(
+                "INSERT INTO " + SCHEMA + ".whatsapp_template (tenant_id, waba_id, meta_id, name, language, category, body, variables, status, enabled) "
+                        + "VALUES (?, '200000000000001', ?, ?, 'en', 'UTILITY', ?, CAST(? AS jsonb), ?, ?) RETURNING id",
+                UUID.class, TENANT, "meta-" + name, name, body, variables, status, enabled);
     }
 
     private static <T> T TENANT_CALL(java.util.function.Supplier<T> call) {

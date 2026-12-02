@@ -8,6 +8,7 @@ import com.kvs.core.messaging.JobHandler;
 import com.kvs.core.tenancy.TenantContext;
 import com.kvs.crm.channel.entity.WebhookEvent;
 import com.kvs.crm.channel.repo.WebhookEventRepository;
+import com.kvs.crm.channel.service.TemplateService;
 import com.kvs.crm.channel.service.WhatsAppInboundProcessor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -34,15 +35,18 @@ public class WhatsAppInboundJob implements JobHandler {
     private final JdbcTemplate jdbc;
 
     public WhatsAppInboundJob(WebhookEventRepository events, WhatsAppInboundProcessor processor, ObjectMapper json,
-                              JdbcTemplate jdbc, com.kvs.crm.inbox.service.WhatsAppCallService calls) {
+                              JdbcTemplate jdbc, com.kvs.crm.inbox.service.WhatsAppCallService calls,
+                              TemplateService templates) {
         this.events = events;
         this.processor = processor;
         this.json = json;
         this.jdbc = jdbc;
         this.calls = calls;
+        this.templates = templates;
     }
 
     private final com.kvs.crm.inbox.service.WhatsAppCallService calls;
+    private final TemplateService templates;
 
     @Override
     public String type() {
@@ -69,6 +73,11 @@ public class WhatsAppInboundJob implements JobHandler {
             for (JsonNode entry : root.path("entry")) {
                 for (JsonNode change : entry.path("changes")) {
                     JsonNode value = change.path("value");
+                    if ("message_template_status_update".equals(change.path("field").asText(""))) {
+                        // Found by Meta's template id within this tenant's rows, so no other tenant's template matches
+                        templates.onWebhook(entry.path("id").asText(""), value);
+                        continue;
+                    }
                     String phoneNumberId = value.path("metadata").path("phone_number_id").asText(null);
                     if (phoneNumberId != null && !ownsNumber(phoneNumberId)) {
                         // One delivery can carry several numbers, and the job runs once per tenant that owns one of them.

@@ -48,7 +48,13 @@ public class RepSettingsService {
         return jdbc.queryForList("SELECT id, type, code, label FROM skill ORDER BY type, code");
     }
 
-    /** A rep's name, status, capacity, shifts and skills */
+    /** Every active doctor, for the manager's doctor checklist */
+    public List<Map<String, Object>> doctorCatalogue(UserRef caller) {
+        access.requireManager(caller);
+        return jdbc.queryForList("SELECT id, name, speciality FROM doctor WHERE active ORDER BY name");
+    }
+
+    /** A rep's name, status, capacity, shifts, skills and doctors */
     public Map<String, Object> settings(UserRef caller, UUID userId) {
         access.requireManager(caller);
         List<Map<String, Object>> profile = jdbc.queryForList(
@@ -73,7 +79,31 @@ public class RepSettingsService {
         out.put("skills", jdbc.queryForList(
                 "SELECT s.id, s.type, s.code, s.label FROM rep_skill rs JOIN skill s ON s.id = rs.skill_id "
                         + "WHERE rs.user_id = ? ORDER BY s.type, s.code", userId));
+        out.put("doctors", jdbc.queryForList(
+                "SELECT d.id, d.name, d.speciality FROM rep_doctor rd JOIN doctor d ON d.id = rd.doctor_id "
+                        + "WHERE rd.user_id = ? ORDER BY d.name", userId));
         return out;
+    }
+
+    /** Replaces all of a rep's doctors. Each id must be a doctor of this tenant. */
+    @Transactional
+    public void replaceDoctors(UserRef caller, UUID userId, List<UUID> doctorIds) {
+        access.requireManager(caller);
+        requireRep(userId);
+        Set<UUID> unique = new LinkedHashSet<>(doctorIds == null ? List.<UUID>of() : doctorIds);
+        if (!unique.isEmpty()) {
+            String placeholders = String.join(",", Collections.nCopies(unique.size(), "?"));
+            Long found = jdbc.queryForObject("SELECT count(*) FROM doctor WHERE id IN (" + placeholders + ")",
+                    Long.class, unique.toArray());
+            if (found == null || found != unique.size()) {
+                throw ApiException.badRequest("unknown_doctor", "One of the doctors does not exist");
+            }
+        }
+        String tenant = tenant();
+        jdbc.update("DELETE FROM rep_doctor WHERE user_id = ?", userId);
+        for (UUID doctor : unique) {
+            jdbc.update("INSERT INTO rep_doctor (user_id, doctor_id, tenant_id) VALUES (?, ?, ?)", userId, doctor, tenant);
+        }
     }
 
     /** Replaces all of a rep's weekly shifts. Each shift must end after it starts, and shifts on one day may not overlap. */

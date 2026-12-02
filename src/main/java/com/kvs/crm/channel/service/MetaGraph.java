@@ -10,6 +10,7 @@ import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientResponseException;
 
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Supplier;
@@ -105,6 +106,60 @@ public class MetaGraph {
         String status = on ? "ENABLED" : "DISABLED";
         post(step, token, Map.of("calling", Map.of("status", status, "callback_permission_status", status)),
                 "/{v}/{id}/settings", version, phoneNumberId);
+    }
+
+    // ===== Billing (the WhatsApp Billing tab). Read only: nothing is sent to a customer. =====
+
+    /** Message volume and cost by pricing category, per day, for the account's numbers. Unix seconds for the range. */
+    public JsonNode pricingAnalytics(String step, String token, String wabaId, long start, long end) {
+        return get(step, token, "/{v}/{waba}/pricing_analytics?start={s}&end={e}&granularity=DAILY"
+                + "&metric_types={m}&dimensions={d}", version, wabaId, start, end, "[\"VOLUME\",\"COST\"]", "[\"PRICING_CATEGORY\"]");
+    }
+
+    /** Call count, average duration and cost by direction, per day, for the account's numbers. Unix seconds for the range. */
+    public JsonNode callAnalytics(String step, String token, String wabaId, long start, long end) {
+        return get(step, token, "/{v}/{waba}/call_analytics?start={s}&end={e}&granularity=DAILY"
+                + "&metric_types={m}&dimensions={d}", version, wabaId, start, end,
+                "[\"COUNT\",\"AVERAGE_DURATION\",\"COST\"]", "[\"DIRECTION\"]");
+    }
+
+    // ===== Message templates (plan 14). The WhatsApp Business Account (WABA) owns them. =====
+
+    /** Every template of the account, 100 at a time, following the paging links to the end */
+    public List<JsonNode> templates(String step, String token, String wabaId) {
+        List<JsonNode> all = new java.util.ArrayList<>();
+        JsonNode page = get(step, token, "/{v}/{waba}/message_templates?fields=id,name,language,category,status,rejected_reason,components&limit=100",
+                version, wabaId);
+        while (true) {
+            page.path("data").forEach(all::add);
+            String next = page.path("paging").path("next").asText("");
+            if (next.isBlank()) {
+                return all;
+            }
+            java.net.URI nextUri = java.net.URI.create(next);
+            page = call(step, () -> rest.get().uri(nextUri)
+                    .header("Authorization", "Bearer " + token)
+                    .retrieve()
+                    .body(JsonNode.class));
+        }
+    }
+
+    /** Submits a template for review. Returns Meta's template id. */
+    public String createTemplate(String step, String token, String wabaId, Map<String, Object> body) {
+        return post(step, token, body, "/{v}/{waba}/message_templates", version, wabaId).path("id").asText(null);
+    }
+
+    /** Edits a rejected or draft template in Meta. Only the components can change. */
+    public void editTemplate(String step, String token, String metaId, Map<String, Object> body) {
+        post(step, token, body, "/{v}/{id}", version, metaId);
+    }
+
+    /** Deletes the template in Meta. Meta removes every language of that name. */
+    public void deleteTemplate(String step, String token, String wabaId, String name) {
+        call(step, () -> rest.delete().uri("/{v}/{waba}/message_templates?name={n}", version, wabaId, name)
+                .header("Authorization", "Bearer " + token)
+                .retrieve()
+                .body(JsonNode.class));
     }
 
     private JsonNode get(String step, String token, String uri, Object... vars) {

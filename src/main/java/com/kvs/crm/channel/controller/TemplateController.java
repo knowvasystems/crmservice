@@ -1,0 +1,99 @@
+package com.kvs.crm.channel.controller;
+
+import com.kvs.crm.auth.service.UserDirectory.UserRef;
+import com.kvs.crm.channel.service.MetaCallException;
+import com.kvs.crm.channel.service.MetaError;
+import com.kvs.crm.channel.service.TemplateService;
+import com.kvs.crm.channel.service.TemplateService.Template;
+import com.kvs.crm.channel.service.TemplateService.TemplateRequest;
+import com.kvs.crm.web.CurrentUser;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.DeleteMapping;
+import org.springframework.web.bind.annotation.ExceptionHandler;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.PutMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RestController;
+
+import java.security.Principal;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+
+/** WhatsApp message templates (docs/plans/14-whatsapp-templates.md). Managers read; admins write, submit and delete. */
+@RestController
+@RequestMapping("/api/v1/channel/templates")
+public class TemplateController {
+
+    public record EnabledBody(boolean enabled) {
+    }
+
+    public record SyncResult(int seen) {
+    }
+
+    private final TemplateService templates;
+    private final CurrentUser currentUser;
+
+    public TemplateController(TemplateService templates, CurrentUser currentUser) {
+        this.templates = templates;
+        this.currentUser = currentUser;
+    }
+
+    @GetMapping
+    public List<Template> list(Principal principal) {
+        return templates.list(currentUser.require(principal));
+    }
+
+    @PostMapping
+    public Template create(@RequestBody TemplateRequest body, Principal principal) {
+        return templates.save(currentUser.require(principal), null, body);
+    }
+
+    @PutMapping("/{id}")
+    public Template update(@PathVariable UUID id, @RequestBody TemplateRequest body, Principal principal) {
+        return templates.save(currentUser.require(principal), id, body);
+    }
+
+    @PostMapping("/{id}/submit")
+    public Template submit(@PathVariable UUID id, Principal principal) {
+        return templates.submit(currentUser.require(principal), id);
+    }
+
+    @PostMapping("/sync")
+    public SyncResult sync(Principal principal) {
+        UserRef caller = currentUser.require(principal);
+        // Reading Meta is a manager's job, so the check comes first; the sync itself is the same for both
+        templates.list(caller);
+        return new SyncResult(templates.syncTenant());
+    }
+
+    @PutMapping("/{id}/enabled")
+    public Template enabled(@PathVariable UUID id, @RequestBody EnabledBody body, Principal principal) {
+        return templates.enable(currentUser.require(principal), id, body.enabled());
+    }
+
+    @DeleteMapping("/{id}")
+    public ResponseEntity<Void> delete(@PathVariable UUID id, Principal principal) {
+        templates.delete(currentUser.require(principal), id);
+        return ResponseEntity.noContent().build();
+    }
+
+    /** Meta refused a call. Same shape as the WhatsApp settings page: the step, Meta's code and trace ID, and its message. */
+    @ExceptionHandler(MetaCallException.class)
+    public ResponseEntity<Map<String, Object>> metaRefused(MetaCallException e) {
+        MetaError error = e.error();
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("error", "meta_rejected");
+        body.put("step", error.step());
+        body.put("code", error.code());
+        body.put("subcode", error.subcode());
+        body.put("fbtraceId", error.fbtraceId());
+        body.put("message", error.message());
+        return ResponseEntity.status(HttpStatus.UNPROCESSABLE_ENTITY).body(body);
+    }
+}

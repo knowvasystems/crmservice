@@ -3,6 +3,8 @@ package com.kvs.crm.channel.controller;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.kvs.crm.auth.service.UserDirectory.UserRef;
 import com.kvs.crm.channel.service.MetaCallException;
+import com.kvs.crm.channel.service.BillingSummaryService;
+import com.kvs.crm.channel.service.BillingSwitchService;
 import com.kvs.crm.channel.service.MetaError;
 import com.kvs.crm.channel.service.SettingsRateLimiter;
 import com.kvs.crm.channel.service.WhatsAppAppSettingsService;
@@ -23,6 +25,7 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.security.Principal;
@@ -63,17 +66,22 @@ public class WhatsAppSettingsController {
     private final WhatsAppNumberService numbers;
     private final SettingsRateLimiter limiter;
     private final CurrentUser currentUser;
+    private final BillingSwitchService billing;
+    private final BillingSummaryService billingSummaries;
 
     private final String contextPath;
 
     public WhatsAppSettingsController(WhatsAppAppSettingsService app, WhatsAppNumberService numbers,
-                                      SettingsRateLimiter limiter, CurrentUser currentUser,
-                                      
+                                      SettingsRateLimiter limiter, CurrentUser currentUser, BillingSwitchService billing,
+                                      BillingSummaryService billingSummaries,
+
                                       @Value("${server.servlet.context-path:}") String contextPath) {
         this.app = app;
         this.numbers = numbers;
         this.limiter = limiter;
         this.currentUser = currentUser;
+        this.billing = billing;
+        this.billingSummaries = billingSummaries;
 
         this.contextPath = contextPath == null ? "" : contextPath;
     }
@@ -169,6 +177,26 @@ public class WhatsAppSettingsController {
         limiter.check(caller.id());
         String origin = app.saveCallbackOrigin(caller, body.url());
         return Map.of("origin", origin, "webhookUrl", origin + contextPath + "/api/v1/public/webhooks/whatsapp");
+    }
+
+    /** The Billing tab's two switches. */
+    @GetMapping("/billing")
+    public BillingSwitchService.Switches billing(Principal principal) {
+        return billing.view(currentUser.require(principal));
+    }
+
+    /** What Meta bills for the account over the last N days (Meta's approximate figures). refresh=true skips the 15-minute cache. */
+    @GetMapping("/billing/summary")
+    public BillingSummaryService.Summary billingSummary(@RequestParam(defaultValue = "7") int days,
+                                                       @RequestParam(defaultValue = "false") boolean refresh, Principal principal) {
+        return billingSummaries.summary(currentUser.require(principal), days, refresh);
+    }
+
+    @PutMapping("/billing")
+    public BillingSwitchService.Switches saveBilling(@RequestBody BillingSwitchService.SwitchRequest body, Principal principal) {
+        UserRef caller = currentUser.require(principal);
+        limiter.check(caller.id());
+        return billing.save(caller, body);
     }
 
     @DeleteMapping("/number")

@@ -27,6 +27,9 @@ public class RepSettingsController {
     public record SkillsRequest(List<UUID> skillIds) {
     }
 
+    public record DoctorsRequest(List<UUID> doctorIds) {
+    }
+
     private final RepSettingsService settings;
     private final CurrentUser currentUser;
 
@@ -38,6 +41,17 @@ public class RepSettingsController {
     @GetMapping("/skills")
     public ResponseEntity<List<Map<String, Object>>> skills(Principal principal) {
         return ResponseEntity.ok(settings.skillCatalogue(currentUser.require(principal)));
+    }
+
+    @GetMapping("/doctors")
+    public ResponseEntity<List<Map<String, Object>>> doctors(Principal principal) {
+        return ResponseEntity.ok(settings.doctorCatalogue(currentUser.require(principal)));
+    }
+
+    @PutMapping("/reps/{userId}/doctors")
+    public ResponseEntity<Void> doctors(@PathVariable UUID userId, @RequestBody DoctorsRequest body, Principal principal) {
+        settings.replaceDoctors(currentUser.require(principal), userId, body.doctorIds());
+        return ResponseEntity.noContent().build();
     }
 
     @GetMapping("/reps/{userId}/settings")

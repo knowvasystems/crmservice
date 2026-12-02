@@ -17,8 +17,9 @@ import java.util.Set;
 import java.util.UUID;
 
 /**
- * The qualifying bot for a new lead: asks for the language (buttons), then the product (list), then, when the tenant has
- * 2 or more active branches, the branch (list), and routes the lead. Numbers belong to the tenant, so the branch answer
+ * The qualifying bot for a new lead: asks for the language (buttons), then the product (list), then the doctor of that
+ * product (list, skipped when there is one or none), then, when the tenant has 2 or more active branches, the branch
+ * (list), and routes the lead. Numbers belong to the tenant, so the branch answer
  * moves the lead to that branch before it is routed (docs/plans/10-multiple-numbers.md, decision 5).
  * It routes early when the customer types free text or stays silent for two minutes. A send failure routes at once.
  * State lives in bot_session: ASK_LANGUAGE, ASK_PRODUCT, ASK_BRANCH, DONE.
@@ -30,6 +31,8 @@ public class BotService {
     public static final Duration ANSWER_WINDOW = Duration.ofMinutes(2);
     static final int MAX_PRODUCT_ROWS = 10;
     static final int MAX_BRANCH_ROWS = 10;
+    static final int MAX_DOCTOR_ROWS = 10;
+    static final String DOCTOR_QUESTION = "Which doctor would you like to see?";
 
     private record Session(UUID contactId, UUID dealId, UUID conversationId, String step) {
     }
@@ -93,6 +96,14 @@ public class BotService {
         } else if ("ASK_PRODUCT".equals(session.step()) && replyId != null && replyId.startsWith("prod:")) {
             jdbc.update("UPDATE deals SET product = ?, updated_at = ? WHERE id = ?",
                     replyId.substring("prod:".length()), Timestamp.from(now), session.dealId());
+            if (askDoctor(session, now) || askBranch(session, now)) {
+                return;
+            }
+        } else if ("ASK_DOCTOR".equals(session.step()) && replyId != null && replyId.startsWith("doc:")) {
+            // Only an active doctor of the product's speciality is accepted; anything else leaves the lead without one
+            jdbc.update("UPDATE deals SET doctor_id = (SELECT d.id FROM doctor d JOIN deals x ON x.id = ? "
+                            + "WHERE d.id = CAST(? AS uuid) AND d.active AND d.speciality = x.product), updated_at = ? WHERE id = ?",
+                    session.dealId(), replyId.substring("doc:".length()), Timestamp.from(now), session.dealId());
             if (askBranch(session, now)) {
                 return;
             }
@@ -139,6 +150,38 @@ public class BotService {
         }
         messenger.recordBotMessage(session.conversationId(), "interactive", body, metaId, now);
         jdbc.update("UPDATE bot_session SET step = 'ASK_PRODUCT', updated_at = ? WHERE contact_id = ?",
+                Timestamp.from(now), session.contactId());
+        return true;
+    }
+
+    /**
+     * Asks which doctor, from the active doctors whose speciality is the lead's product. With exactly one such doctor the
+     * lead is given that doctor without asking. False when it did not ask (none, or one, or a failed send).
+     */
+    private boolean askDoctor(Session session, Instant now) {
+        List<Map<String, String>> rows = jdbc.query(
+                "SELECT d.id, d.name FROM doctor d JOIN deals x ON x.id = ? "
+                        + "WHERE d.active AND d.speciality = x.product ORDER BY d.name LIMIT ?",
+                (rs, i) -> button("doc:" + rs.getString("id"), truncate(rs.getString("name"), 24)),
+                session.dealId(), MAX_DOCTOR_ROWS);
+        if (rows.isEmpty()) {
+            return false;
+        }
+        if (rows.size() == 1) {
+            jdbc.update("UPDATE deals SET doctor_id = CAST(? AS uuid), updated_at = ? WHERE id = ?",
+                    rows.get(0).get("id").substring("doc:".length()), Timestamp.from(now), session.dealId());
+            return false;
+        }
+        String body = DOCTOR_QUESTION;
+        String metaId;
+        try {
+            metaId = messenger.sendList(session.contactId(), body, "Choose", rows);
+        } catch (RuntimeException e) {
+            log.warn("Bot could not send the doctor list, routing the lead now: {}", e.getMessage());
+            return false;
+        }
+        messenger.recordBotMessage(session.conversationId(), "interactive", body, metaId, now);
+        jdbc.update("UPDATE bot_session SET step = 'ASK_DOCTOR', updated_at = ? WHERE contact_id = ?",
                 Timestamp.from(now), session.contactId());
         return true;
     }
