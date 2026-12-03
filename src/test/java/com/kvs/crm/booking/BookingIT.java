@@ -78,6 +78,10 @@ class BookingIT {
     @BeforeEach
     void setUp() {
         cleanAll();
+        // Other test classes leave WhatsApp numbers on other WABAs; the booking templates live on this one
+        jdbc.update("DELETE FROM " + SCHEMA + ".whatsapp_config");
+        tenantNumber(jdbc, "1000000000000001", true);
+        approvedBookingTemplates();
         doctor = UUID.randomUUID();
         jdbc.update("INSERT INTO " + SCHEMA + ".doctor (id, tenant_id, name, speciality, languages, slot_minutes, fee, active) "
                 + "VALUES (?, ?, ?, 'General physician', '{en}', 15, 500.00, true)", doctor, TENANT, DOCTOR_PREFIX + doctor);
@@ -455,11 +459,42 @@ class BookingIT {
 
         UUID appt = as(() -> appointments.book(MANAGER_USER, new BookRequest(lead, doctor, at(8, 11, 0), null, true)));
 
-        verify(whatsapp).sendTemplate(any(), any(), eq("appointment_confirmation"), any(), any());
+        verify(whatsapp).sendTemplate(any(), any(), eq("rn_appointment_confirmed"), any(), any());
         verify(whatsapp, never()).sendText(any(), any(), any());
         assertThat(eventTypes(appt)).doesNotContain("NOTIFY_FAILED");
         String type = jdbc.queryForObject("SELECT content_type FROM " + SCHEMA + ".messages "
                 + "WHERE sender_type = 'bot' AND message_id = 'wamid.TEMPLATE1'", String.class);
         assertThat(type).isEqualTo("template");
+    }
+
+    /**
+     * The approved booking templates on the test WABA, with their variables set as an admin would set them. The body
+     * text is what a customer reads inside the 24-hour window.
+     */
+    private void approvedBookingTemplates() {
+        jdbc.update("DELETE FROM " + SCHEMA + ".whatsapp_template");
+        approvedTemplate("rn_appointment_confirmed", "Hi {{1}}, your appointment with {{2}} is booked for {{3}} ({{4}}).",
+                "[{\"index\":1,\"source\":\"CUSTOMER_FIRST_NAME\",\"example\":\"Asha\"},"
+                        + "{\"index\":2,\"source\":\"DOCTOR\",\"example\":\"Dr Mehta\"},"
+                        + "{\"index\":3,\"source\":\"APPOINTMENT_DATETIME\",\"example\":\"5 Dec 2026, 10:30 AM\"},"
+                        + "{\"index\":4,\"source\":\"APPOINTMENT_REF\",\"example\":\"3F9A1C2B\"}]");
+        approvedTemplate("rn_appointment_rescheduled", "Hi {{1}}, your appointment is moved to {{2}}, with {{3}}.",
+                "[{\"index\":1,\"source\":\"CUSTOMER_FIRST_NAME\",\"example\":\"Asha\"},"
+                        + "{\"index\":2,\"source\":\"APPOINTMENT_DATETIME\",\"example\":\"5 Dec 2026, 10:30 AM\"},"
+                        + "{\"index\":3,\"source\":\"DOCTOR\",\"example\":\"Dr Mehta\"}]");
+        approvedTemplate("appointment_reminder", "Hi {{1}}, a reminder of your appointment with {{2}} on {{3}}.",
+                "[{\"index\":1,\"source\":\"CUSTOMER_FIRST_NAME\",\"example\":\"Asha\"},"
+                        + "{\"index\":2,\"source\":\"DOCTOR\",\"example\":\"Dr Mehta\"},"
+                        + "{\"index\":3,\"source\":\"APPOINTMENT_DATETIME\",\"example\":\"5 Dec 2026, 10:30 AM\"}]");
+        approvedTemplate("appointment_cancelled", "Hi {{1}}, your appointment with {{2}} on {{3}} is cancelled.",
+                "[{\"index\":1,\"source\":\"CUSTOMER_FIRST_NAME\",\"example\":\"Asha\"},"
+                        + "{\"index\":2,\"source\":\"DOCTOR\",\"example\":\"Dr Mehta\"},"
+                        + "{\"index\":3,\"source\":\"APPOINTMENT_DATETIME\",\"example\":\"5 Dec 2026, 10:30 AM\"}]");
+    }
+
+    private void approvedTemplate(String name, String body, String variables) {
+        jdbc.update("INSERT INTO " + SCHEMA + ".whatsapp_template (tenant_id, waba_id, meta_id, name, language, category, body, variables, status, enabled) "
+                + "VALUES (?, '200000000000001', ?, ?, 'en', 'UTILITY', ?, CAST(? AS jsonb), 'APPROVED', true)",
+                TENANT, "meta-" + name, name, body, variables);
     }
 }

@@ -13,11 +13,14 @@ import org.springframework.stereotype.Service;
 import java.sql.Timestamp;
 import java.time.Clock;
 import java.time.Instant;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -35,7 +38,12 @@ import java.util.regex.Pattern;
 public class TemplateService {
 
     /** Where a variable's value comes from. FREE_TEXT is not offered (plan 14, decision 2). */
-    public static final Set<String> SOURCES = Set.of("CUSTOMER_FIRST_NAME", "PRODUCT", "DOCTOR", "REP_FIRST_NAME", "BUSINESS_NAME");
+    public static final Set<String> SOURCES = Set.of("CUSTOMER_FIRST_NAME", "PRODUCT", "DOCTOR", "REP_FIRST_NAME", "BUSINESS_NAME",
+            "APPOINTMENT_DATETIME", "APPOINTMENT_REF");
+
+    /** The clinic's time zone: appointment times are shown in it (business hours are IST too) */
+    static final ZoneId CLINIC_ZONE = ZoneId.of("Asia/Kolkata");
+    private static final DateTimeFormatter APPOINTMENT_TIME = DateTimeFormatter.ofPattern("d MMM yyyy, h:mm a", Locale.ENGLISH);
     static final Pattern PLACEHOLDER = Pattern.compile("\\{\\{(\\d+)}}");
     static final Pattern NAME = Pattern.compile("^[a-z0-9_]+$");
     static final Set<String> LANGUAGES = Set.of("en", "hi");
@@ -158,8 +166,27 @@ public class TemplateService {
             case "PRODUCT" -> "our services";
             case "DOCTOR" -> "our doctor";
             case "REP_FIRST_NAME" -> "our team";
+            // Only shown in the pop-up preview: a send with no appointment is refused before it fills (see needsAppointment)
+            case "APPOINTMENT_DATETIME" -> "your appointment time";
+            case "APPOINTMENT_REF" -> "your appointment";
             default -> "us";
         };
+    }
+
+    /** True when the template shows an appointment and this lead has none coming up: such a message is not sent */
+    public boolean needsAppointment(Template t, Map<String, String> sources) {
+        return t.variables().stream().anyMatch(v -> v.source().startsWith("APPOINTMENT_")
+                && (sources.get(v.source()) == null || sources.get(v.source()).isBlank()));
+    }
+
+    /** The appointment's start as the customer reads it, in clinic time: "5 Dec 2026, 10:30 AM" */
+    public static String appointmentDateTime(Instant start) {
+        return APPOINTMENT_TIME.withZone(CLINIC_ZONE).format(start);
+    }
+
+    /** A short reference for the appointment: the first 8 characters of its id, upper case */
+    public static String appointmentRef(UUID appointmentId) {
+        return appointmentId.toString().substring(0, 8).toUpperCase(Locale.ROOT);
     }
 
     /** The WABA of a sending number, or null when the number is not saved */
@@ -255,6 +282,24 @@ public class TemplateService {
             throw ApiException.badRequest("variables_missing", "Set every variable before you show it to reps");
         }
         jdbc.update("UPDATE whatsapp_template SET enabled = ?, updated_at = ? WHERE id = ?", on, Timestamp.from(clock.instant()), id);
+        return get(id);
+    }
+
+    /**
+     * Sets where each {{n}} of an approved template comes from (the lead field and the example). Meta's text is not changed,
+     * so nothing is sent to Meta. This is how a template imported from Meta gets its variables. Only approved templates.
+     */
+    public Template setVariables(UserRef caller, UUID id, List<Variable> variables) {
+        access.requireAdmin(caller);
+        Template t = get(id);
+        if (!"APPROVED".equals(t.status())) {
+            throw ApiException.conflict("not_approved", "Variables can be set on an approved template only");
+        }
+        // The same checks as a new template, against the stored text and buttons
+        List<Variable> checked = validate(new TemplateRequest(t.name(), t.language(), t.headerText(), t.body(), t.footerText(),
+                variables, t.category(), t.buttons(), t.callPermission()));
+        jdbc.update("UPDATE whatsapp_template SET variables = CAST(? AS jsonb), updated_at = ? WHERE id = ?",
+                toJson(checked), Timestamp.from(clock.instant()), id);
         return get(id);
     }
 

@@ -1,6 +1,10 @@
 package com.kvs.crm.booking.service;
 
+import com.kvs.core.tenancy.TenantContext;
 import com.kvs.crm.channel.service.ContactMessenger;
+import com.kvs.crm.channel.service.TemplateService;
+import com.kvs.crm.channel.service.TemplateService.Filled;
+import com.kvs.crm.channel.service.TemplateService.Template;
 import com.kvs.crm.routing.service.BusinessHours;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
@@ -10,57 +14,95 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.format.DateTimeFormatter;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 
 /**
- * Sends the booking templates to a customer. A failed send is reported as false, never thrown: the booking or the
- * cancel has already been saved, and the caller records the failure. Templates never carry the visit reason.
+ * Sends a booking message to a customer, using the approved WhatsApp template for that message. The variables are
+ * filled from the lead and the appointment, by the sources the admin set in the app (plan 14). A failed send is
+ * reported, never thrown: the booking or the cancel has already been saved, and the caller records the failure.
  */
 @Service
 public class BookingNotifier {
 
     static final DateTimeFormatter WHEN = DateTimeFormatter.ofPattern("EEE d MMM h:mm a", Locale.ENGLISH);
 
+    /** Which booking message is being sent */
+    public enum Use { CONFIRMATION, RESCHEDULED, REMINDER, CANCELLED }
+
+    /** What a booking message is about: the customer, the appointment and the doctor's name */
+    public record Booking(UUID contactId, UUID appointmentId, String doctor, Instant startAt) {
+    }
+
     private final ContactMessenger messenger;
     private final BookingSettings settings;
+    private final TemplateService templates;
     private final JdbcTemplate jdbc;
     private final Clock clock;
 
-    public BookingNotifier(ContactMessenger messenger, BookingSettings settings, JdbcTemplate jdbc, Clock clock) {
+    public BookingNotifier(ContactMessenger messenger, BookingSettings settings, TemplateService templates, JdbcTemplate jdbc,
+                           Clock clock) {
         this.messenger = messenger;
         this.settings = settings;
+        this.templates = templates;
         this.jdbc = jdbc;
         this.clock = clock;
     }
 
+    /** The approved template name used for this message */
+    public String templateName(Use use) {
+        return settings.templateName(use);
+    }
+
     /** True when WhatsApp accepted the message */
-    public boolean send(UUID contactId, String template, List<String> params) {
-        return failure(contactId, template, params) == null;
+    public boolean send(Use use, Booking booking) {
+        return failure(use, booking) == null;
     }
 
     /**
-     * Sends the template. Returns null when WhatsApp accepted it, otherwise the reason (Meta's error text when it gave one),
-     * so the appointment's event log can say why a customer was not told.
+     * Sends the message. Returns null when WhatsApp accepted it, otherwise the reason, so the appointment's event log
+     * can say why a customer was not told. A missing or unfilled template is a reason too, never a message with
+     * placeholders in it.
      */
-    public String failure(UUID contactId, String template, List<String> params) {
+    public String failure(Use use, Booking booking) {
+        String name = templateName(use);
         try {
-            // Inside the customer's 24-hour window the same text goes free-form (docs/plans/08-appointment-booking.md);
-            // outside it WhatsApp only accepts an approved template.
-            // Each message is stored in the conversation, so the thread shows what the customer was sent.
+            Optional<Template> found = messenger.approvedTemplate(booking.contactId(), name);
+            if (found.isEmpty()) {
+                return "no approved template named " + name;
+            }
+            Template template = found.get();
+            if (!template.complete()) {
+                return "template " + name + " has no variable sources set";
+            }
+            Filled filled = templates.fill(template, values(booking));
             Instant now = clock.instant();
-            String text = freeForm(template, params);
-            if (insideWindow(contactId)) {
-                messenger.sendTextRecorded(contactId, text, now);
+            // Inside the customer's 24-hour window the same wording goes free-form; outside it only the approved template is allowed
+            if (insideWindow(booking.contactId())) {
+                messenger.sendTextRecorded(booking.contactId(), filled.preview(), now);
             } else {
-                messenger.sendTemplateRecorded(contactId, template, params, text, now);
+                messenger.sendTemplateRecorded(booking.contactId(), template, filled.params(), filled.preview(), now);
             }
             return null;
         } catch (RuntimeException e) {
             String message = e.getMessage() == null || e.getMessage().isBlank() ? e.getClass().getSimpleName() : e.getMessage();
             return message.length() > 300 ? message.substring(0, 300) : message;
         }
+    }
+
+    /** The values for each template source, for this customer's appointment. Sources not listed fall back in TemplateService. */
+    private Map<String, String> values(Booking booking) {
+        Map<String, String> out = new HashMap<>();
+        out.put("CUSTOMER_FIRST_NAME", greeting(booking.contactId()));
+        out.put("DOCTOR", booking.doctor());
+        out.put("BUSINESS_NAME", businessName());
+        out.put("APPOINTMENT_DATETIME", TemplateService.appointmentDateTime(booking.startAt()));
+        out.put("APPOINTMENT_REF", TemplateService.appointmentRef(booking.appointmentId()));
+        return out;
     }
 
     /** The customer wrote to us within the last 24 hours, on any of the tenant's numbers */
@@ -70,34 +112,24 @@ public class BookingNotifier {
         return last != null && last.toInstant().isAfter(clock.instant().minus(Duration.ofHours(24)));
     }
 
-    /** The body of each booking template, with the same parameters, for a free-form reply */
-    static String freeForm(String template, List<String> p) {
-        return switch (template) {
-            case "appointment_confirmation" -> "Hi %s, your appointment with %s is booked for %s. Branch: %s."
-                    .formatted(p.get(0), p.get(1), p.get(2), p.get(3));
-            case "appointment_reminder" -> "Hi %s, a reminder of your appointment with %s on %s. Please arrive 10 minutes early."
-                    .formatted(p.get(0), p.get(1), p.get(2));
-            case "appointment_cancelled" -> "Hi %s, your appointment with %s on %s is cancelled. Reply here to book another time."
-                    .formatted(p.get(0), p.get(1), p.get(2));
-            default -> throw new IllegalArgumentException("No free-form text for template " + template);
-        };
-    }
-
     /** The customer's first name for a message, or "there" when WhatsApp gave no name */
     public String greeting(UUID contactId) {
         String name = jdbc.queryForObject("SELECT name FROM contacts WHERE id = ?", String.class, contactId);
         if (name == null || name.isBlank()) {
             return "there";
         }
-        return name.trim().split("\\s+")[0];
+        return name.trim().split("\s+")[0];
+    }
+
+    /** The business name shown in the app's Settings, the same value the template pop-up uses */
+    private String businessName() {
+        String tenant = TenantContext.current().orElseThrow(() -> new IllegalStateException("No tenant in context"));
+        List<String> names = jdbc.queryForList("SELECT display_name FROM common.tenant_schemas WHERE tenant_id = ?", String.class, tenant);
+        return names.isEmpty() || names.get(0) == null ? "" : names.get(0);
     }
 
     /** A time in the clinic's zone, for example "Sat 7 Dec 10:30 AM" */
     public String when(Instant at) {
         return at.atZone(BusinessHours.ZONE).format(WHEN);
-    }
-
-    public String clinic() {
-        return settings.clinicName();
     }
 }

@@ -16,6 +16,7 @@ import org.springframework.context.annotation.Import;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.ActiveProfiles;
 
+import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
 
@@ -103,6 +104,56 @@ class TemplateServiceIT {
         assertThat(saved.category()).isEqualTo("MARKETING");
         assertThat(saved.wabaId()).isEqualTo(WABA);
         assertThat(saved.variables()).extracting(Variable::source).containsExactly("CUSTOMER_FIRST_NAME");
+    }
+
+    @Test
+    void anApprovedTemplateFromMetaCanGetItsVariablesAndThenBeShown() {
+        UUID id = insert("order_ready", "APPROVED", "104");
+        assertThatThrownBy(() -> TENANT_CALL(() -> templates.enable(admin, id, true))).isInstanceOf(ApiException.class);
+
+        TENANT_CALL(() -> templates.setVariables(admin, id, List.of(new Variable(1, "CUSTOMER_FIRST_NAME", "Asha"))));
+        var shown = TENANT_CALL(() -> templates.enable(admin, id, true));
+
+        assertThat(shown.enabled()).isTrue();
+        assertThat(shown.variables()).extracting(Variable::source).containsExactly("CUSTOMER_FIRST_NAME");
+    }
+
+    @Test
+    void variablesCannotBeSetOnATemplateThatIsNotApproved() {
+        UUID pending = insert("order_ready", "PENDING", "105");
+
+        assertThatThrownBy(() -> TENANT_CALL(() -> templates.setVariables(admin, pending,
+                List.of(new Variable(1, "CUSTOMER_FIRST_NAME", "Asha")))))
+                .isInstanceOf(ApiException.class);
+    }
+
+    @Test
+    void variablesMustMatchTheBodyPlaceholders() {
+        UUID id = insert("order_ready", "APPROVED", "106");
+
+        assertThatThrownBy(() -> TENANT_CALL(() -> templates.setVariables(admin, id, List.of())))
+                .isInstanceOf(ApiException.class);
+        assertThatThrownBy(() -> TENANT_CALL(() -> templates.setVariables(admin, id,
+                List.of(new Variable(2, "PRODUCT", "Ayurveda")))))
+                .isInstanceOf(ApiException.class);
+    }
+
+    @Test
+    void anAppointmentSourceIsAcceptedAndSentOnlyWhenTheLeadHasAnAppointment() {
+        UUID id = insert("order_ready", "APPROVED", "107");
+        TENANT_CALL(() -> templates.setVariables(admin, id, List.of(new Variable(1, "APPOINTMENT_DATETIME", "5 Dec 2026, 10:30 AM"))));
+        var template = TENANT_CALL(() -> templates.list(admin)).stream().filter(t -> t.id().equals(id)).findFirst().orElseThrow();
+
+        assertThat(templates.needsAppointment(template, java.util.Map.of())).isTrue();
+        assertThat(templates.needsAppointment(template, java.util.Map.of("APPOINTMENT_DATETIME", "5 Dec 2026, 10:30 AM"))).isFalse();
+        assertThat(templates.fill(template, java.util.Map.of("APPOINTMENT_DATETIME", "5 Dec 2026, 10:30 AM")).params())
+                .containsExactly("5 Dec 2026, 10:30 AM");
+    }
+
+    @Test
+    void theAppointmentTimeIsShownInClinicTimeAndTheReferenceIsEightCharacters() {
+        assertThat(TemplateService.appointmentDateTime(Instant.parse("2026-12-05T05:00:00Z"))).isEqualTo("5 Dec 2026, 10:30 AM");
+        assertThat(TemplateService.appointmentRef(UUID.fromString("3f9a1c2b-0000-4000-8000-000000000000"))).isEqualTo("3F9A1C2B");
     }
 
     private UUID insert(String name, String status, String metaId) {
