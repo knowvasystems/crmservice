@@ -33,6 +33,8 @@ public final class RoutingFixtures {
         jdbc.execute("DELETE FROM " + SCHEMA + ".whatsapp_call");
         jdbc.execute("DELETE FROM " + SCHEMA + ".task");
         jdbc.execute("DELETE FROM " + SCHEMA + ".bot_session");
+        jdbc.execute("DELETE FROM " + SCHEMA + ".flow_run_event");
+        jdbc.execute("DELETE FROM " + SCHEMA + ".flow_run");
         jdbc.execute("DELETE FROM " + SCHEMA + ".appointment_event");
         jdbc.execute("DELETE FROM " + SCHEMA + ".appointment");
         jdbc.execute("DELETE FROM " + SCHEMA + ".messages");

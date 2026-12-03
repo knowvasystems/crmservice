@@ -65,9 +65,12 @@ public class OutboundMessageService {
     private final Clock clock;
     private final SendingNumber sendingNumber;
     private final TemplateService templates;
+    private final com.kvs.crm.automation.service.FlowEngine flows;
 
     public OutboundMessageService(JdbcTemplate jdbc, WhatsAppClient whatsapp, LeadService leads, RoutingEngine routing,
-                                  TransactionTemplate tx, Clock clock, SendingNumber sendingNumber, TemplateService templates) {
+                                  TransactionTemplate tx, Clock clock, SendingNumber sendingNumber, TemplateService templates,
+                                  com.kvs.crm.automation.service.FlowEngine flows) {
+        this.flows = flows;
         this.sendingNumber = sendingNumber;
         this.jdbc = jdbc;
         this.whatsapp = whatsapp;
@@ -194,6 +197,8 @@ public class OutboundMessageService {
         jdbc.update("UPDATE conversations SET last_message_text = ?, last_message_at = ?, last_reply_at = ?, updated_at = ? WHERE id = ?",
                 body, at, at, at, conversationId);
         leads.recordFirstResponse(conversationId, now).ifPresent(routing::stopSla);
+        // A rep wrote: a flow running in this conversation stops asking (plan 16)
+        flows.takeOver(conversationId, now);
         return messageId;
     }
 

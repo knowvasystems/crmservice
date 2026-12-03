@@ -42,9 +42,13 @@ public class BotService {
     private final RoutingEngine routing;
     private final BotSettingsService settings;
     private final LeadBranch leadBranch;
+    private final FlowEngine flows;
+    private final FlowSettingsService flowSettings;
 
     public BotService(JdbcTemplate jdbc, ContactMessenger messenger, RoutingEngine routing, BotSettingsService settings,
-                      LeadBranch leadBranch) {
+                      LeadBranch leadBranch, FlowEngine flows, FlowSettingsService flowSettings) {
+        this.flows = flows;
+        this.flowSettings = flowSettings;
         this.leadBranch = leadBranch;
         this.jdbc = jdbc;
         this.messenger = messenger;
@@ -57,6 +61,10 @@ public class BotService {
      * the lead at once.
      */
     public boolean start(UUID contactId, UUID dealId, UUID conversationId, Instant now) {
+        if (flowSettings.useFlows()) {
+            // Plan 16: the active new-lead flow ("Lead intake") asks instead of the fixed questions below
+            return flows.startNewLead(contactId, dealId, conversationId, now);
+        }
         BotSettingsService.Texts texts = settings.current();
         String body = texts.languageQuestion();
         String metaId;
@@ -81,6 +89,9 @@ public class BotService {
 
     /** A customer reply during an open bot session. replyId is the button or list row they picked, or null for free text. */
     public void onCustomerReply(UUID contactId, String replyId, Instant now) {
+        if (flows.onCustomerReply(contactId, replyId, now)) {
+            return; // the contact is in a flow (plan 16), whichever engine is switched on now
+        }
         Session session = openSession(contactId).orElse(null);
         if (session == null) {
             return;
@@ -118,8 +129,9 @@ public class BotService {
         finish(session, now);
     }
 
-    /** Routes the leads whose bot has been silent for ANSWER_WINDOW. Returns how many were routed. */
+    /** Routes the leads whose bot or flow has been silent too long (ANSWER_WINDOW, or the flow's timeout). Returns how many. */
     public int expireStale(Instant now) {
+        int flowRuns = flows.expireStale(now);
         List<Session> stale = jdbc.query(
                 "SELECT b.contact_id, b.deal_id, d.conversation_id, b.step FROM bot_session b "
                         + "JOIN deals d ON d.id = b.deal_id WHERE b.step <> 'DONE' AND b.updated_at < ?",
@@ -129,7 +141,7 @@ public class BotService {
         for (Session session : stale) {
             finish(session, now);
         }
-        return stale.size();
+        return stale.size() + flowRuns;
     }
 
     private boolean askProduct(Session session, Instant now) {
