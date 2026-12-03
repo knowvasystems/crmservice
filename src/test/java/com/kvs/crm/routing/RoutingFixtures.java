@@ -41,8 +41,10 @@ public final class RoutingFixtures {
         jdbc.execute("DELETE FROM " + SCHEMA + ".deals");
         jdbc.execute("DELETE FROM " + SCHEMA + ".conversations");
         jdbc.execute("DELETE FROM " + SCHEMA + ".contacts");
-        jdbc.execute("UPDATE " + SCHEMA + ".rep_profile SET status = 'ONLINE', last_assigned_at = NULL, "
-                + "max_active_leads = 30, max_new_per_hour = 8, weight = 1.00");
+        jdbc.execute("UPDATE " + SCHEMA + ".rep_profile SET status = 'OFFLINE', last_assigned_at = NULL");
+        jdbc.update("UPDATE " + SCHEMA + ".rep_profile SET status = 'ONLINE', last_assigned_at = NULL, "
+                + "max_active_leads = 30, max_new_per_hour = 8, weight = 1.00 "
+                + "WHERE user_id IN (?, ?, ?, ?)", RAVI, MEENA, KIRAN, DIVYA);
     }
 
     /** A WhatsApp business number of the test tenant (numbers belong to the tenant): the channel row that finds the tenant, and its config. */
@@ -110,8 +112,9 @@ public final class RoutingFixtures {
     }
 
     public static void setAllReps(JdbcTemplate jdbc, String status, int maxActive, int maxNewPerHour, String weight) {
-        jdbc.update("UPDATE " + SCHEMA + ".rep_profile SET status = ?, max_active_leads = ?, max_new_per_hour = ?, weight = ?",
-                status, maxActive, maxNewPerHour, new BigDecimal(weight));
+        jdbc.update("UPDATE " + SCHEMA + ".rep_profile SET status = ?, max_active_leads = ?, max_new_per_hour = ?, weight = ? "
+                        + "WHERE user_id IN (?, ?, ?, ?)",
+                status, maxActive, maxNewPerHour, new BigDecimal(weight), RAVI, MEENA, KIRAN, DIVYA);
     }
 
     /** Gives a rep n open leads, each with its own contact */
