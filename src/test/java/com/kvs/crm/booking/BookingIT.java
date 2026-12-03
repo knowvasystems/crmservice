@@ -78,6 +78,9 @@ class BookingIT {
     @BeforeEach
     void setUp() {
         cleanAll();
+        // Other test classes leave WhatsApp numbers on other WABAs; the booking templates live on this one
+        jdbc.update("DELETE FROM " + SCHEMA + ".whatsapp_config");
+        tenantNumber(jdbc, "1000000000000001", true);
         approvedBookingTemplates();
         doctor = UUID.randomUUID();
         jdbc.update("INSERT INTO " + SCHEMA + ".doctor (id, tenant_id, name, speciality, languages, slot_minutes, fee, active) "
