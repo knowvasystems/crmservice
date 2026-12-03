@@ -1,0 +1,13 @@
+**/.git
+**/.github
+**/.gradle
+**/build/classes
+**/build/generated
+**/build/reports
+**/build/test-results
+**/build/tmp
+**/.idea
+**/.vscode
+**/*.log
+.env
+file-vault/
