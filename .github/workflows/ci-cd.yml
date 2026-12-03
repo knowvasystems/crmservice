@@ -1,0 +1,250 @@
+name: CI/CD Pipeline - CRM Service
+
+on:
+  push:
+    branches:
+      - main
+      - develop
+  pull_request:
+    branches:
+      - main
+      - develop
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    name: Build & Package Boot JAR
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Validate Gradle Wrapper
+        uses: gradle/actions/wrapper-validation@v4
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Make Gradle Wrapper Executable
+        run: chmod +x ./gradlew
+
+      - name: Build Executable Boot JAR
+        env:
+          GPR_URL: https://maven.pkg.github.com/nextgenschoolerp/coreservice
+          GPR_USER: ${{ secrets.GPR_USER || secrets.GPR_ACTOR || github.actor }}
+          GPR_TOKEN: ${{ secrets.GPR_TOKEN || secrets.GITHUB_TOKEN }}
+        run: ./gradlew bootJar --no-daemon
+
+      - name: Upload Built Application JAR
+        uses: actions/upload-artifact@v4
+        with:
+          name: service-boot-jar
+          path: build/libs/*.jar
+          retention-days: 1
+
+  test:
+    name: Run Tests
+    needs: build
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: testpassword
+          POSTGRES_DB: wacrm_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Initialize Test Database Schema
+        env:
+          PGPASSWORD: testpassword
+        run: |
+          sudo apt-get update && sudo apt-get install -y postgresql-client
+          psql -h localhost -U postgres -d wacrm_test -v ON_ERROR_STOP=1 -f .github/ci-db/01_common_schema.sql
+          sed 's/__TENANT_ID__/b7e2c0a4-6f1d-4a3e-9c5b-0a0c0ac0ffee/g' .github/ci-db/02_common_data.sql | psql -h localhost -U postgres -d wacrm_test -v ON_ERROR_STOP=1
+          sed -e 's/__TENANT_SCHEMA__/acmedata/g' -e 's/__TENANT_ID__/b7e2c0a4-6f1d-4a3e-9c5b-0a0c0ac0ffee/g' .github/ci-db/03_tenant_schema.sql | psql -h localhost -U postgres -d wacrm_test -v ON_ERROR_STOP=1
+          sed -e 's/__TENANT_SCHEMA__/acmedata/g' -e 's/__TENANT_ID__/b7e2c0a4-6f1d-4a3e-9c5b-0a0c0ac0ffee/g' .github/ci-db/04_tenant_data_dev.sql | psql -h localhost -U postgres -d wacrm_test -v ON_ERROR_STOP=1
+          psql -h localhost -U postgres -d wacrm_test -v ON_ERROR_STOP=1 -c "ALTER DATABASE wacrm_test SET search_path TO common;"
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Make Gradle Wrapper Executable
+        run: chmod +x ./gradlew
+
+      - name: Run Tests
+        env:
+          DB_PASSWORD: testpassword
+          JWT_SECRET: dGVzdC1vbmx5LWNybS1qd3Qta2V5LW5vdC1mb3ItcHJvZHVjdGlvbi0wMTIzNDU2Nzg5
+          GPR_URL: https://maven.pkg.github.com/nextgenschoolerp/coreservice
+          GPR_USER: ${{ secrets.GPR_USER || secrets.GPR_ACTOR || github.actor }}
+          GPR_TOKEN: ${{ secrets.GPR_TOKEN || secrets.GITHUB_TOKEN }}
+        run: ./gradlew test --no-daemon
+
+      - name: Upload Test Results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: service-test-reports
+          path: build/reports/tests/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  docker-build-publish:
+    name: Build & Publish Docker Image
+    needs: [build, test]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Download Built Application JAR
+        uses: actions/download-artifact@v4
+        with:
+          name: service-boot-jar
+          path: build/libs
+
+      - name: Verify Application JAR
+        run: ls -la build/libs
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker Metadata & Tags
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+            type=ref,event=branch
+            type=ref,event=pr
+            type=semver,pattern={{version}}
+            type=sha,format=short,prefix=sha-
+
+      - name: Build and Push Docker Image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  notify-failure:
+    name: Notify Failure via Email
+    needs: [build, test, docker-build-publish]
+    if: always() && contains(needs.*.result, 'failure')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Get Last Committer Info
+        id: committer
+        run: |
+          COMMITTER_EMAIL="${{ github.event.head_commit.author.email }}"
+          COMMITTER_NAME="${{ github.event.head_commit.author.name }}"
+          COMMIT_MSG="${{ github.event.head_commit.message }}"
+
+          if [ -z "$COMMITTER_EMAIL" ]; then
+            COMMITTER_EMAIL=$(git log -1 --pretty=format:'%ae')
+          fi
+          if [ -z "$COMMITTER_NAME" ]; then
+            COMMITTER_NAME=$(git log -1 --pretty=format:'%an')
+          fi
+          if [ -z "$COMMITTER_MSG" ]; then
+            COMMIT_MSG=$(git log -1 --pretty=format:'%s')
+          fi
+
+          echo "email=$COMMITTER_EMAIL" >> $GITHUB_OUTPUT
+          echo "name=$COMMITTER_NAME" >> $GITHUB_OUTPUT
+          echo "message=$COMMIT_MSG" >> $GITHUB_OUTPUT
+
+      - name: Send Failure Notification Email
+        if: env.SMTP_SERVER != '' && steps.committer.outputs.email != ''
+        continue-on-error: true
+        uses: dawidd6/action-send-mail@v3
+        env:
+          SMTP_SERVER: ${{ secrets.SMTP_SERVER }}
+        with:
+          server_address: ${{ secrets.SMTP_SERVER }}
+          server_port: ${{ secrets.SMTP_PORT || 587 }}
+          username: ${{ secrets.SMTP_USERNAME }}
+          password: ${{ secrets.SMTP_PASSWORD }}
+          subject: "[CI/CD FAILED] ${{ github.repository }} (${{ github.ref_name }})"
+          to: ${{ steps.committer.outputs.email }}
+          from: ${{ secrets.NOTIFICATION_SENDER_EMAIL || secrets.SMTP_USERNAME }}
+          body: |
+            CI/CD Pipeline Failure Notification
+
+            Repository: ${{ github.repository }}
+            Branch:     ${{ github.ref_name }}
+            Workflow:   ${{ github.workflow }}
+            Run Number: #${{ github.run_number }}
+
+            Committer:  ${{ steps.committer.outputs.name }} <${{ steps.committer.outputs.email }}>
+            Commit SHA: ${{ github.sha }}
+            Message:    ${{ steps.committer.outputs.message }}
+
+            Stage Statuses:
+            - Build:  ${{ needs.build.result }}
+            - Test:   ${{ needs.test.result }}
+            - Docker: ${{ needs.docker-build-publish.result }}
+
+            View detailed run log:
+            ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+      - name: Fallback Notification Info
+        if: env.SMTP_SERVER == ''
+        env:
+          SMTP_SERVER: ${{ secrets.SMTP_SERVER }}
+        run: |
+          echo "::warning title=SMTP Not Configured::SMTP_SERVER secret is not configured. Failure notification email was skipped."
+          echo "To enable failure email alerts to committers, configure secrets: SMTP_SERVER, SMTP_PORT, SMTP_USERNAME, SMTP_PASSWORD."
+          echo "Target Committer: ${{ steps.committer.outputs.name }} <${{ steps.committer.outputs.email }}>"

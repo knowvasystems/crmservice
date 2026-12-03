@@ -41,6 +41,11 @@ public class WhatsAppInboundProcessor {
 
     private static final Map<String, Integer> RANK = Map.of("sending", 0, "sent", 1, "delivered", 2, "read", 3);
 
+    /** The two buttons of the Hindi call-consent template (call_consent_hi), and the reply IDs a tap gets */
+    static final String CONSENT_YES = "हाँ";
+    static final String CONSENT_NO = "नहीं";
+    static final String CONSENT_PREFIX = "call_consent:";
+
     private final JdbcTemplate jdbc;
     private final ContactService contacts;
     private final ConversationService conversations;
@@ -92,6 +97,8 @@ public class WhatsAppInboundProcessor {
         }
 
         Contact contact = contacts.findOrCreate(from, fromUserId, profileName);
+        // The customer's first WhatsApp message is their consent to be contacted (contacts.consent_at)
+        contacts.recordConsent(contact, clock.instant());
         // Numbers belong to the tenant, so the branch comes from the customer, not from the number they wrote to
         UUID branch = leadBranch.forContact(contact.getId());
         Conversation conversation = conversations.findOrCreate(contact.getId(), branch);
@@ -135,6 +142,10 @@ public class WhatsAppInboundProcessor {
             if (!bot.start(contact.getId(), opened.deal().getId(), conversation.getId(), at)) {
                 routing.route(opened.deal().getId(), Set.of(), "NEW", at);
             }
+        } else if (content.replyId() != null && content.replyId().startsWith(CONSENT_PREFIX)) {
+            // The answer to the call-consent template: the bot is not involved. This message opened the 24-hour window,
+            // so the rep can now ask WhatsApp's own call permission question.
+            conversationRepository.flush();
         } else {
             // A lead that is already open: a reply during a bot session goes to the bot; otherwise nothing happens here.
             // The bot may move the conversation to another branch with plain SQL, so write the entity first.
@@ -231,6 +242,15 @@ public class WhatsAppInboundProcessor {
                     }
                     JsonNode reply = interactive.has("button_reply") ? interactive.path("button_reply") : interactive.path("list_reply");
                     return new Content("interactive", field(reply, "title"), null, null, field(reply, "id"));
+                }
+                case "button": {
+                    // A tap on a quick-reply button of a template: the call-consent answer (plan 14), or any other template button
+                    String text = field(message.path("button"), "text");
+                    // NFC, so a Devanagari label compares equal whatever codepoints Meta's copy uses
+                    String answer = text == null ? null : java.text.Normalizer.normalize(text.trim(), java.text.Normalizer.Form.NFC);
+                    String replyId = CONSENT_YES.equals(answer) ? CONSENT_PREFIX + "yes"
+                            : CONSENT_NO.equals(answer) ? CONSENT_PREFIX + "no" : null;
+                    return new Content("interactive", text, null, null, replyId);
                 }
                 case "image":
                 case "document":

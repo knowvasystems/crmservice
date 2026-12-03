@@ -79,12 +79,15 @@ public class WhatsAppClient {
 
     /** Sends an approved template. Used outside the 24-hour customer-service window. */
     public String sendTemplate(String phoneNumberId, String to, String name, String language, List<String> params) {
-        Map<String, Object> template = Map.of(
-                "name", name,
-                "language", Map.of("code", language),
-                "components", List.of(Map.of(
-                        "type", "body",
-                        "parameters", params.stream().map(p -> Map.of("type", "text", "text", p)).toList())));
+        // A template without variables (the call consent) has no body component at all
+        Map<String, Object> template = new java.util.HashMap<>();
+        template.put("name", name);
+        template.put("language", Map.of("code", language));
+        if (!params.isEmpty()) {
+            template.put("components", List.of(Map.of(
+                    "type", "body",
+                    "parameters", params.stream().map(p -> Map.of("type", "text", "text", p)).toList())));
+        }
         return send(phoneNumberId, Map.of(
                 "messaging_product", "whatsapp",
                 "to", to,

@@ -64,8 +64,13 @@ public class ContactMessenger {
 
     /** Sends an approved template (for example a missed-call message) to the contact, in English */
     public String sendTemplate(UUID contactId, String name, List<String> params) {
+        return sendTemplate(contactId, name, "en", params);
+    }
+
+    /** Sends an approved template in the given language code (en, hi) with values for its body variables */
+    public String sendTemplate(UUID contactId, String name, String language, List<String> params) {
         Target target = target(contactId);
-        return whatsapp.sendTemplate(target.phoneNumberId(), target.to(), name, "en", params);
+        return whatsapp.sendTemplate(target.phoneNumberId(), target.to(), name, language, params);
     }
 
     /** conversationId is null when the contact has no conversation yet, so there is no thread to store a message in */

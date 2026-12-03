@@ -208,16 +208,84 @@ class WhatsAppCallIT {
     }
 
     @Test
-    void askingOutsideThe24HourWindowIsRefused() {
+    void askingOutsideThe24HourWindowNeedsTheApprovedConsentTemplate() {
         UUID old = leadWithConversation(30);
+        // No approved call_consent_hi yet: refused, and nothing is sent
         assertThatThrownBy(() -> TenantContext.runAs(TENANT, () -> calls.askPermission(REP_RAVI, old)))
-                .isInstanceOf(ApiException.class).extracting("code").isEqualTo("window_closed");
+                .isInstanceOf(ApiException.class).extracting("code").isEqualTo("consent_template_missing");
 
         UUID fresh = leadWithConversation(2);
         when(messenger.sendCallPermissionRequest(org.mockito.ArgumentMatchers.any(), anyString())).thenReturn("wamid.ASK1");
         TenantContext.runAs(TENANT, () -> calls.askPermission(REP_RAVI, fresh));
         assertThat(jdbc.queryForObject("SELECT content_text FROM " + SCHEMA + ".messages WHERE message_id = 'wamid.ASK1'", String.class))
                 .startsWith("Asked to call");
+    }
+
+    @Test
+    void outsideTheWindowAHindiCustomerGetsTheApprovedConsentTemplate() {
+        // The fixture rows this test adds are removed at the end, whether it passes or not
+        boolean configAdded = jdbc.update("INSERT INTO " + SCHEMA + ".whatsapp_config (phone_number_id, waba_id, access_token_enc, updated_by) "
+                + "VALUES (?, '1000000000000001', 'x', ?) ON CONFLICT (phone_number_id) DO NOTHING", PNID, RAVI) == 1;
+        try {
+            String waba = jdbc.queryForObject("SELECT waba_id FROM " + SCHEMA + ".whatsapp_config WHERE phone_number_id = ?", String.class, PNID);
+            jdbc.update("DELETE FROM " + SCHEMA + ".whatsapp_template WHERE name = 'call_consent_hi'");
+            jdbc.update("INSERT INTO " + SCHEMA + ".whatsapp_template (tenant_id, waba_id, meta_id, name, language, category, body, status, enabled) "
+                    + "VALUES (?, ?, 'meta-consent-hi', 'call_consent_hi', 'hi', 'UTILITY', 'नमस्ते', 'APPROVED', true)", TENANT, waba);
+            UUID old = leadWithConversation(30);
+            jdbc.update("UPDATE " + SCHEMA + ".contacts SET language = 'hi' WHERE id = (SELECT contact_id FROM " + SCHEMA + ".deals WHERE id = ?)", old);
+            when(messenger.sendTemplate(org.mockito.ArgumentMatchers.any(), anyString(), anyString(), org.mockito.ArgumentMatchers.anyList()))
+                    .thenReturn("wamid.CONSENT1");
+
+            TenantContext.runAs(TENANT, () -> calls.askPermission(REP_RAVI, old));
+
+            assertThat(jdbc.queryForObject("SELECT template_name FROM " + SCHEMA + ".messages WHERE message_id = 'wamid.CONSENT1'", String.class))
+                    .isEqualTo("call_consent_hi");
+            // A second ask within 24 hours is refused, and nothing more is sent
+            assertThatThrownBy(() -> TenantContext.runAs(TENANT, () -> calls.askPermission(REP_RAVI, old)))
+                    .isInstanceOf(ApiException.class).extracting("code").isEqualTo("consent_already_sent");
+            org.mockito.Mockito.verify(messenger, org.mockito.Mockito.times(1))
+                    .sendTemplate(org.mockito.ArgumentMatchers.any(), anyString(), anyString(), org.mockito.ArgumentMatchers.anyList());
+        } finally {
+            jdbc.update("DELETE FROM " + SCHEMA + ".whatsapp_template WHERE name = 'call_consent_hi'");
+            if (configAdded) {
+                jdbc.update("DELETE FROM " + SCHEMA + ".whatsapp_config WHERE phone_number_id = ?", PNID);
+            }
+        }
+    }
+
+    @Test
+    void anApprovedCallPermissionTemplateIsPreferredOverTheConsentTemplate() throws Exception {
+        boolean configAdded = jdbc.update("INSERT INTO " + SCHEMA + ".whatsapp_config (phone_number_id, waba_id, access_token_enc, updated_by) "
+                + "VALUES (?, '1000000000000001', 'x', ?) ON CONFLICT (phone_number_id) DO NOTHING", PNID, RAVI) == 1;
+        try {
+            String waba = jdbc.queryForObject("SELECT waba_id FROM " + SCHEMA + ".whatsapp_config WHERE phone_number_id = ?", String.class, PNID);
+            jdbc.update("DELETE FROM " + SCHEMA + ".whatsapp_template WHERE name IN ('call_consent_hi', 'call_permission_hi')");
+            jdbc.update("INSERT INTO " + SCHEMA + ".whatsapp_template (tenant_id, waba_id, meta_id, name, language, category, body, status, enabled) "
+                    + "VALUES (?, ?, 'meta-consent-hi', 'call_consent_hi', 'hi', 'UTILITY', 'नमस्ते', 'APPROVED', true)", TENANT, waba);
+            jdbc.update("INSERT INTO " + SCHEMA + ".whatsapp_template (tenant_id, waba_id, meta_id, name, language, category, body, status, enabled, call_permission) "
+                    + "VALUES (?, ?, 'meta-permission-hi', 'call_permission_hi', 'hi', 'UTILITY', 'क्या हम कॉल कर सकते हैं?', 'APPROVED', false, true)", TENANT, waba);
+            UUID old = leadWithConversation(30);
+            jdbc.update("UPDATE " + SCHEMA + ".contacts SET language = 'hi' WHERE id = (SELECT contact_id FROM " + SCHEMA + ".deals WHERE id = ?)", old);
+            when(meta.callPermission(anyString(), anyString(), anyString(), anyString())).thenReturn(json.readTree("""
+                    {"permission":{"status":"no_permission"},"actions":[]}"""));
+            when(messenger.sendTemplate(org.mockito.ArgumentMatchers.any(), anyString(), anyString(), org.mockito.ArgumentMatchers.anyList()))
+                    .thenReturn("wamid.PERM1");
+
+            var p = TenantContext.callAs(TENANT, () -> calls.permission(REP_RAVI, old));
+            assertThat(p).containsEntry("consentKind", "permission").containsEntry("consentReady", true);
+
+            TenantContext.runAs(TENANT, () -> calls.askPermission(REP_RAVI, old));
+
+            assertThat(jdbc.queryForObject("SELECT template_name FROM " + SCHEMA + ".messages WHERE message_id = 'wamid.PERM1'", String.class))
+                    .isEqualTo("call_permission_hi");
+            assertThatThrownBy(() -> TenantContext.runAs(TENANT, () -> calls.askPermission(REP_RAVI, old)))
+                    .isInstanceOf(ApiException.class).extracting("code").isEqualTo("consent_already_sent");
+        } finally {
+            jdbc.update("DELETE FROM " + SCHEMA + ".whatsapp_template WHERE name IN ('call_consent_hi', 'call_permission_hi')");
+            if (configAdded) {
+                jdbc.update("DELETE FROM " + SCHEMA + ".whatsapp_config WHERE phone_number_id = ?", PNID);
+            }
+        }
     }
 
     @Test
