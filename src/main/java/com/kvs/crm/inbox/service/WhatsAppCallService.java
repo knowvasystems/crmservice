@@ -6,6 +6,7 @@ import com.kvs.crm.auth.service.UserDirectory.UserRef;
 import com.kvs.crm.channel.service.ChannelSettings;
 import com.kvs.crm.channel.service.MetaCallException;
 import com.kvs.crm.channel.service.MetaGraph;
+import com.kvs.crm.channel.service.TemplateService;
 import com.kvs.crm.contact.entity.Contact;
 import com.kvs.crm.contact.service.ContactService;
 import com.kvs.crm.inbox.entity.Conversation;
@@ -28,6 +29,7 @@ import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 
@@ -55,13 +57,16 @@ public class WhatsAppCallService {
     private final Clock clock;
     private final com.kvs.crm.channel.service.ContactMessenger messenger;
     private final com.kvs.crm.channel.service.SendingNumber sendingNumber;
+    private final com.kvs.crm.channel.service.TemplateService templates;
 
     public WhatsAppCallService(JdbcTemplate jdbc, ContactService contacts, ConversationService conversations, LeadService leads,
                                LeadBranch leadBranch, RoutingEngine routing, MetaGraph meta, ChannelSettings settings,
                                ApplicationEventPublisher events, Clock clock,
-                               com.kvs.crm.channel.service.ContactMessenger messenger, com.kvs.crm.channel.service.SendingNumber sendingNumber) {
+                               com.kvs.crm.channel.service.ContactMessenger messenger, com.kvs.crm.channel.service.SendingNumber sendingNumber,
+                               com.kvs.crm.channel.service.TemplateService templates) {
         this.messenger = messenger;
         this.sendingNumber = sendingNumber;
+        this.templates = templates;
         this.jdbc = jdbc;
         this.contacts = contacts;
         this.conversations = conversations;
@@ -84,6 +89,10 @@ public class WhatsAppCallService {
 
     /** What the customer sees when asked for permission to call (plan 11, Phase 2) */
     static final String PERMISSION_TEXT = "May we call you on WhatsApp about your enquiry?";
+    /** The same question in Hindi, for a contact whose language the bot set to hi. WhatsApp's own buttons stay as Meta sets them. */
+    static final String PERMISSION_TEXT_HI = "क्या हम आपकी पूछताछ के बारे में WhatsApp पर आपको कॉल कर सकते हैं?";
+    /** The Hindi call-consent template, sent outside the 24-hour window (plan 14). Its buttons are the answers. */
+    static final String CONSENT_TEMPLATE_HI = "call_consent_hi";
     /** How long the connect webhook of a call out waits for the call's row (Meta can answer before our insert commits) */
     private static final int ROW_WAIT_TRIES = 15;
 
@@ -278,7 +287,8 @@ public class WhatsAppCallService {
     /**
      * Whether this person may call the lead's customer now, or ask them for permission first. Meta decides: a customer
      * who called us in the last 7 days, or who allowed calls, may be called; anyone else must be asked, at most once a day
-     * and twice a week. Asking without a template is only possible inside the 24-hour window.
+     * and twice a week. Inside the 24-hour window the ask is free-form; outside it, the approved call-consent template is sent
+     * (consentReady says whether that is possible for this customer).
      */
     public Map<String, Object> permission(UserRef caller, UUID dealId) {
         Target t = target(caller, dealId);
@@ -304,26 +314,95 @@ public class WhatsAppCallService {
         m.put("canCall", canCall);
         m.put("canAsk", canAsk);
         m.put("windowOpen", t.windowOpen());
+        // Outside the window, the ask goes out as the approved call-consent template (see askPermission)
+        Optional<TemplateService.Template> consent = t.windowOpen() ? Optional.empty() : consentTemplate(t, contactLanguage(t.contactId()));
+        m.put("consentReady", t.windowOpen() || consent.isPresent());
+        // "permission": one-tap Allow calls template; "consent": the older हाँ / नहीं template; null inside the window
+        m.put("consentKind", consent.map(c -> c.callPermission() ? "permission" : "consent").orElse(null));
+        m.put("consentSent", !t.windowOpen() && consentSentWithin24h(t));
         return m;
     }
 
-    /** Sends WhatsApp's "may we call you?" message. Free-form, so only inside the 24-hour window. */
+    /**
+     * Whether a call-permission or call-consent template already went to this conversation in the last 24 hours: one
+     * ask a day, not a loop (Meta also allows one call-permission request a day)
+     */
+    private boolean consentSentWithin24h(Target t) {
+        Integer count = jdbc.queryForObject("SELECT COUNT(*) FROM messages WHERE conversation_id = ? AND created_at > ? AND template_name IS NOT NULL "
+                        + "AND (template_name = ? OR template_name IN (SELECT name FROM whatsapp_template WHERE call_permission))",
+                Integer.class, t.conversationId(), Timestamp.from(clock.instant().minus(Duration.ofHours(24))), CONSENT_TEMPLATE_HI);
+        return count != null && count > 0;
+    }
+
+    /**
+     * Asks the customer whether we may call them. Inside the 24-hour window this is WhatsApp's own "may we call you?"
+     * message. Outside it, an approved call-permission template goes out: the same "Allow calls" request with our text,
+     * so the customer taps once. Until one is approved, a Hindi customer gets the older call_consent_hi (हाँ / नहीं),
+     * whose yes only opens the window, so the rep must ask again.
+     */
     @Transactional
     public void askPermission(UserRef caller, UUID dealId) {
         Target t = target(caller, dealId);
+        // The question follows the contact's language, as the bot recorded it (contacts.language: hi, en or null)
+        String language = contactLanguage(t.contactId());
         if (!t.windowOpen()) {
-            throw ApiException.conflict("window_closed", "The customer last wrote over 24 hours ago. Asking now needs an approved call-permission template, which is not set up yet.");
+            askWithConsentTemplate(caller, t, language);
+            return;
         }
+        String text = "hi".equals(language) ? PERMISSION_TEXT_HI : PERMISSION_TEXT;
         String metaId;
         try {
-            metaId = messenger.sendCallPermissionRequest(t.contactId(), PERMISSION_TEXT);
+            metaId = messenger.sendCallPermissionRequest(t.contactId(), text);
         } catch (RuntimeException e) {
             throw ApiException.badRequest("call_failed", "WhatsApp did not send the request: " + e.getMessage());
         }
         Timestamp at = Timestamp.from(clock.instant());
         jdbc.update("INSERT INTO messages (tenant_id, conversation_id, phone_number_id, sender_type, sender_id, content_type, content_text, message_id, status, created_at) "
                 + "VALUES (?, ?, ?, 'agent', ?, 'interactive', ?, ?, 'sent', ?)", tenant(), t.conversationId(), t.phoneNumberId(), caller.id(),
-                "Asked to call: " + PERMISSION_TEXT, metaId, at);
+                "Asked to call: " + text, metaId, at);
+        jdbc.update("UPDATE conversations SET last_message_text = ?, last_message_at = ?, updated_at = ? WHERE id = ?",
+                "Asked to call on WhatsApp", at, at, t.conversationId());
+    }
+
+    /** The contact's language as the bot recorded it: hi, en or null */
+    private String contactLanguage(UUID contactId) {
+        return jdbc.queryForObject("SELECT language FROM contacts WHERE id = ?", String.class, contactId);
+    }
+
+    /**
+     * The template to ask with outside the window, for this customer's language: an approved call-permission template
+     * (one tap), else for Hindi the older call_consent_hi (plan 14). A contact without a language counts as English.
+     */
+    private Optional<TemplateService.Template> consentTemplate(Target t, String language) {
+        String waba = templates.wabaOf(t.phoneNumberId());
+        if (waba == null) {
+            return Optional.empty();
+        }
+        String lang = "hi".equals(language) ? "hi" : "en";
+        Optional<TemplateService.Template> permission = templates.approvedCallPermission(waba, lang);
+        if (permission.isPresent() || !"hi".equals(lang)) {
+            return permission;
+        }
+        return templates.approvedNamed(waba, CONSENT_TEMPLATE_HI, "hi");
+    }
+
+    /** Outside the 24-hour window: the approved call-consent template, recorded in the conversation as sent by this rep */
+    private void askWithConsentTemplate(UserRef caller, Target t, String language) {
+        TemplateService.Template consent = consentTemplate(t, language).orElseThrow(() -> ApiException.conflict("consent_template_missing",
+                "The customer last wrote over 24 hours ago. Asking now sends the call-consent template, which is not approved for this customer yet."));
+        if (consentSentWithin24h(t)) {
+            throw ApiException.conflict("consent_already_sent", "The call-consent message was already sent to this customer in the last 24 hours. Ask again tomorrow.");
+        }
+        String metaId;
+        try {
+            metaId = messenger.sendTemplate(t.contactId(), consent.name(), consent.language(), List.of());
+        } catch (RuntimeException e) {
+            throw ApiException.badRequest("call_failed", "WhatsApp did not send the request: " + e.getMessage());
+        }
+        Timestamp at = Timestamp.from(clock.instant());
+        jdbc.update("INSERT INTO messages (tenant_id, conversation_id, phone_number_id, sender_type, sender_id, content_type, content_text, message_id, status, created_at, template_name) "
+                + "VALUES (?, ?, ?, 'agent', ?, 'template', ?, ?, 'sent', ?, ?)", tenant(), t.conversationId(), t.phoneNumberId(), caller.id(),
+                "Asked to call: " + consent.body(), metaId, at, consent.name());
         jdbc.update("UPDATE conversations SET last_message_text = ?, last_message_at = ?, updated_at = ? WHERE id = ?",
                 "Asked to call on WhatsApp", at, at, t.conversationId());
     }

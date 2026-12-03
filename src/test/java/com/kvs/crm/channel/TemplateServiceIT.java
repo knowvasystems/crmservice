@@ -86,7 +86,7 @@ class TemplateServiceIT {
 
     @Test
     void aTemplateMustUseEveryVariableItNames() {
-        var request = new TemplateRequest("order_ready", "en", null, "Hi {{1}}, your order is ready.", null, List.of(), "UTILITY");
+        var request = new TemplateRequest("order_ready", "en", null, "Hi {{1}}, your order is ready.", null, List.of(), "UTILITY", List.of(), null);
 
         assertThatThrownBy(() -> TENANT_CALL(() -> templates.save(admin, null, request)))
                 .isInstanceOf(ApiException.class);
@@ -95,7 +95,7 @@ class TemplateServiceIT {
     @Test
     void aValidTemplateIsSavedAsADraftWithItsVariables() {
         var request = new TemplateRequest("order_ready", "en", null, "Hi {{1}}, your order is ready.", null,
-                List.of(new Variable(1, "CUSTOMER_FIRST_NAME", "Asha")), "MARKETING");
+                List.of(new Variable(1, "CUSTOMER_FIRST_NAME", "Asha")), "MARKETING", List.of(), null);
 
         var saved = TENANT_CALL(() -> templates.save(admin, null, request));
 

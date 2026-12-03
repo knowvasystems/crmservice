@@ -47,7 +47,8 @@ public class TemplateService {
     /** One template as the app shows it */
     public record Template(UUID id, String wabaId, String metaId, String name, String language, String category,
                            String headerText, String body, String footerText, List<Variable> variables, String status,
-                           String rejectedReason, boolean enabled, Instant syncedAt) {
+                           String rejectedReason, boolean enabled, Instant syncedAt, List<String> buttons,
+                           boolean callPermission) {
 
         /** Every {{n}} in the body has a variable, so the message can be filled in */
         public boolean complete() {
@@ -57,8 +58,13 @@ public class TemplateService {
 
     /** What the editor saves */
     public record TemplateRequest(String name, String language, String headerText, String body, String footerText,
-                                  List<Variable> variables, String category) {
+                                  List<Variable> variables, String category, List<String> buttons,
+                                  Boolean callPermission) {
     }
+
+    /** Most quick-reply buttons a template can have, and the most characters in one (Meta's limits) */
+    static final int MAX_BUTTONS = 3;
+    static final int MAX_BUTTON_TEXT = 25;
 
     /** The categories the app writes. Meta's AUTHENTICATION templates are not kept here. */
     static final Set<String> CATEGORIES = Set.of("UTILITY", "MARKETING");
@@ -85,7 +91,7 @@ public class TemplateService {
     }
 
     private static final String COLUMNS = "id, waba_id, meta_id, name, language, category, header_text, body, footer_text, "
-            + "variables::text AS variables, status, rejected_reason, enabled, synced_at";
+            + "variables::text AS variables, status, rejected_reason, enabled, synced_at, buttons::text AS buttons, call_permission";
 
     // ---- Reading ----
 
@@ -106,6 +112,22 @@ public class TemplateService {
         return jdbc.query("SELECT " + COLUMNS + " FROM whatsapp_template WHERE id = ?", (rs, i) -> read(rs), id).stream()
                 .filter(t -> t.wabaId().equals(wabaId) && "APPROVED".equals(t.status()) && t.enabled() && t.complete())
                 .findFirst();
+    }
+
+    /** The approved template with this name and language on a WABA (any enabled state), or empty. For a system message such as the call consent. */
+    public Optional<Template> approvedNamed(String wabaId, String name, String language) {
+        return jdbc.query("SELECT " + COLUMNS + " FROM whatsapp_template WHERE waba_id = ? AND name = ? AND language = ? AND status = 'APPROVED'",
+                (rs, i) -> read(rs), wabaId, name, language).stream().findFirst();
+    }
+
+    /**
+     * An approved call-permission template (call_permission_request component) in this language without variables, or
+     * empty. Ask to call sends it outside the 24-hour window: one message, one "Allow calls" tap.
+     */
+    public Optional<Template> approvedCallPermission(String wabaId, String language) {
+        return jdbc.query("SELECT " + COLUMNS + " FROM whatsapp_template WHERE waba_id = ? AND language = ? AND status = 'APPROVED' "
+                        + "AND call_permission ORDER BY updated_at DESC", (rs, i) -> read(rs), wabaId, language).stream()
+                .filter(t -> t.variables().isEmpty() && placeholders(t.body()).isEmpty()).findFirst();
     }
 
     /** The message as the customer reads it, and the values for Meta in variable order */
@@ -156,15 +178,18 @@ public class TemplateService {
         List<Variable> variables = validate(request);
         String category = categoryOf(request.category());
         String variablesJson = toJson(variables);
+        List<String> buttons = validateButtons(request.buttons());
+        String buttonsJson = toJsonList(buttons);
+        boolean callPermission = validateCallPermission(request.callPermission(), buttons);
         Timestamp now = Timestamp.from(clock.instant());
         if (id == null) {
             try {
                 UUID created = jdbc.queryForObject(
                         "INSERT INTO whatsapp_template (tenant_id, waba_id, name, language, category, header_text, body, footer_text, variables, "
-                                + "created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, CAST(? AS jsonb), ?, ?, ?) RETURNING id",
+                                + "buttons, call_permission, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, CAST(? AS jsonb), CAST(? AS jsonb), ?, ?, ?, ?) RETURNING id",
                         UUID.class, tenant(), sender.wabaId(), request.name(), request.language(), category,
-                        blankToNull(request.headerText()), request.body(), blankToNull(request.footerText()), variablesJson,
-                        caller.id(), now, now);
+                        blankToNull(request.headerText()), request.body(), blankToNull(request.footerText()), variablesJson, buttonsJson,
+                        callPermission, caller.id(), now, now);
                 return get(created);
             } catch (org.springframework.dao.DuplicateKeyException e) {
                 throw ApiException.conflict("template_exists", "A template with this name and language already exists");
@@ -177,9 +202,9 @@ public class TemplateService {
         // A changed rejected template goes back to draft: it must be submitted again
         try {
             jdbc.update("UPDATE whatsapp_template SET name = ?, language = ?, category = ?, header_text = ?, body = ?, footer_text = ?, "
-                            + "variables = CAST(? AS jsonb), status = 'DRAFT', rejected_reason = NULL, updated_at = ? WHERE id = ?",
+                            + "variables = CAST(? AS jsonb), buttons = CAST(? AS jsonb), call_permission = ?, status = 'DRAFT', rejected_reason = NULL, updated_at = ? WHERE id = ?",
                     request.name(), request.language(), category, blankToNull(request.headerText()), request.body(),
-                    blankToNull(request.footerText()), variablesJson, now, id);
+                    blankToNull(request.footerText()), variablesJson, buttonsJson, callPermission, now, id);
         } catch (org.springframework.dao.DuplicateKeyException e) {
             throw ApiException.conflict("template_exists", "A template with this name and language already exists");
         }
@@ -352,6 +377,38 @@ public class TemplateService {
         return vars.stream().sorted(java.util.Comparator.comparingInt(Variable::index)).toList();
     }
 
+    /** The quick-reply texts, trimmed and without blanks: at most 3, each at most 25 characters */
+    static List<String> validateButtons(List<String> buttons) {
+        if (buttons == null) {
+            return List.of();
+        }
+        List<String> out = buttons.stream().map(b -> b == null ? "" : b.trim()).filter(b -> !b.isEmpty()).toList();
+        if (out.size() > MAX_BUTTONS) {
+            throw ApiException.badRequest("bad_buttons", "A template has at most " + MAX_BUTTONS + " buttons");
+        }
+        for (String b : out) {
+            if (b.length() > MAX_BUTTON_TEXT) {
+                throw ApiException.badRequest("bad_button", "A button text is at most " + MAX_BUTTON_TEXT + " characters");
+            }
+        }
+        if (new java.util.HashSet<>(out).size() != out.size()) {
+            throw ApiException.badRequest("bad_buttons", "Two buttons have the same text");
+        }
+        return out;
+    }
+
+    /**
+     * Whether the template asks for WhatsApp call permission (Meta's call_permission_request component). Meta's button
+     * is fixed, so it is not combined with quick-reply buttons.
+     */
+    static boolean validateCallPermission(Boolean callPermission, List<String> buttons) {
+        boolean on = Boolean.TRUE.equals(callPermission);
+        if (on && !buttons.isEmpty()) {
+            throw ApiException.badRequest("bad_buttons", "A call-permission template has WhatsApp's own button, so it can't have quick-reply buttons");
+        }
+        return on;
+    }
+
     /** The distinct {{n}} numbers in a text, in order */
     static Set<Integer> placeholders(String text) {
         Set<Integer> out = new TreeSet<>();
@@ -380,6 +437,14 @@ public class TemplateService {
         components.add(body);
         if (t.footerText() != null) {
             components.add(Map.of("type", "FOOTER", "text", t.footerText()));
+        }
+        if (!t.buttons().isEmpty()) {
+            components.add(Map.of("type", "BUTTONS", "buttons", t.buttons().stream()
+                    .map(text -> Map.of("type", "QUICK_REPLY", "text", text)).toList()));
+        }
+        if (t.callPermission()) {
+            // WhatsApp's "Allow calls" request; it has no other fields (plan 11)
+            components.add(Map.of("type", "call_permission_request"));
         }
         return components;
     }
@@ -421,11 +486,21 @@ public class TemplateService {
         String body = "";
         String header = null;
         String footer = null;
+        List<String> buttons = new ArrayList<>();
+        boolean callPermission = false;
         for (JsonNode c : t.path("components")) {
             switch (c.path("type").asText("").toUpperCase()) {
+                case "CALL_PERMISSION_REQUEST" -> callPermission = true;
                 case "BODY" -> body = c.path("text").asText("");
                 case "HEADER" -> header = blankToNull(c.path("text").asText(null));
                 case "FOOTER" -> footer = blankToNull(c.path("text").asText(null));
+                case "BUTTONS" -> {
+                    for (JsonNode b : c.path("buttons")) {
+                        if ("QUICK_REPLY".equalsIgnoreCase(b.path("type").asText("")) && !b.path("text").asText("").isBlank()) {
+                            buttons.add(b.path("text").asText());
+                        }
+                    }
+                }
                 default -> { }
             }
         }
@@ -433,9 +508,9 @@ public class TemplateService {
             return;
         }
         jdbc.update("INSERT INTO whatsapp_template (tenant_id, waba_id, meta_id, name, language, category, header_text, body, footer_text, "
-                        + "status, rejected_reason, enabled, synced_at, created_at, updated_at) "
-                        + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, false, ?, ?, ?)",
-                tenant(), wabaId, metaId, name, language, category, header, body, footer, status, reason, now, now, now);
+                        + "buttons, call_permission, status, rejected_reason, enabled, synced_at, created_at, updated_at) "
+                        + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CAST(? AS jsonb), ?, ?, ?, false, ?, ?, ?)",
+                tenant(), wabaId, metaId, name, language, category, header, body, footer, toJsonList(buttons), callPermission, status, reason, now, now, now);
     }
 
     private Template get(UUID id) {
@@ -451,7 +526,25 @@ public class TemplateService {
         return new Template(rs.getObject("id", UUID.class), rs.getString("waba_id"), rs.getString("meta_id"), rs.getString("name"),
                 rs.getString("language"), rs.getString("category"), rs.getString("header_text"), rs.getString("body"),
                 rs.getString("footer_text"), variables(rs.getString("variables")), rs.getString("status"),
-                rs.getString("rejected_reason"), rs.getBoolean("enabled"), synced == null ? null : synced.toInstant());
+                rs.getString("rejected_reason"), rs.getBoolean("enabled"), synced == null ? null : synced.toInstant(),
+                buttons(rs.getString("buttons")), rs.getBoolean("call_permission"));
+    }
+
+    private List<String> buttons(String text) {
+        try {
+            return text == null ? List.of() : json.readValue(text, new TypeReference<List<String>>() {
+            });
+        } catch (Exception e) {
+            return List.of();
+        }
+    }
+
+    private String toJsonList(List<String> values) {
+        try {
+            return json.writeValueAsString(values == null ? List.of() : values);
+        } catch (Exception e) {
+            throw new IllegalStateException("Could not store the buttons");
+        }
     }
 
     private List<Variable> variables(String text) {
