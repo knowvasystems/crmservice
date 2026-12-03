@@ -49,8 +49,8 @@ jobs:
       - name: Build Executable Boot JAR
         env:
           GPR_URL: https://maven.pkg.github.com/knowvasystems/coreservice
-          GPR_USER: ${{ github.actor }}
-          GPR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GPR_USER: ${{ secrets.GPR_USER || github.actor }}
+          GPR_TOKEN: ${{ secrets.GPR_TOKEN || secrets.GITHUB_TOKEN }}
         run: ./gradlew bootJar --no-daemon
 
       - name: Upload Built Application JAR
@@ -83,8 +83,8 @@ jobs:
       - name: Run Tests
         env:
           GPR_URL: https://maven.pkg.github.com/knowvasystems/coreservice
-          GPR_USER: ${{ github.actor }}
-          GPR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GPR_USER: ${{ secrets.GPR_USER || github.actor }}
+          GPR_TOKEN: ${{ secrets.GPR_TOKEN || secrets.GITHUB_TOKEN }}
         run: ./gradlew test --no-daemon
 
       - name: Upload Test Results
