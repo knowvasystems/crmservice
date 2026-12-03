@@ -48,8 +48,8 @@ jobs:
 
       - name: Build Executable Boot JAR
         env:
-          GPR_URL: https://maven.pkg.github.com/knowvasystems/coreservice
-          GPR_USER: ${{ secrets.GPR_USER || github.actor }}
+          GPR_URL: https://maven.pkg.github.com/nextgenschoolerp/coreservice
+          GPR_USER: ${{ secrets.GPR_USER || secrets.GPR_ACTOR || github.actor }}
           GPR_TOKEN: ${{ secrets.GPR_TOKEN || secrets.GITHUB_TOKEN }}
         run: ./gradlew bootJar --no-daemon
 
@@ -82,8 +82,8 @@ jobs:
 
       - name: Run Tests
         env:
-          GPR_URL: https://maven.pkg.github.com/knowvasystems/coreservice
-          GPR_USER: ${{ secrets.GPR_USER || github.actor }}
+          GPR_URL: https://maven.pkg.github.com/nextgenschoolerp/coreservice
+          GPR_USER: ${{ secrets.GPR_USER || secrets.GPR_ACTOR || github.actor }}
           GPR_TOKEN: ${{ secrets.GPR_TOKEN || secrets.GITHUB_TOKEN }}
         run: ./gradlew test --no-daemon
 
@@ -181,6 +181,7 @@ jobs:
 
       - name: Send Failure Notification Email
         if: env.SMTP_SERVER != '' && steps.committer.outputs.email != ''
+        continue-on-error: true
         uses: dawidd6/action-send-mail@v3
         env:
           SMTP_SERVER: ${{ secrets.SMTP_SERVER }}
