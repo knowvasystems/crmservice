@@ -97,6 +97,8 @@ public class WhatsAppInboundProcessor {
         }
 
         Contact contact = contacts.findOrCreate(from, fromUserId, profileName);
+        // The customer's first WhatsApp message is their consent to be contacted (contacts.consent_at)
+        contacts.recordConsent(contact, clock.instant());
         // Numbers belong to the tenant, so the branch comes from the customer, not from the number they wrote to
         UUID branch = leadBranch.forContact(contact.getId());
         Conversation conversation = conversations.findOrCreate(contact.getId(), branch);

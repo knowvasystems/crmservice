@@ -128,6 +128,8 @@ class WhatsAppInboundIT {
         Contact contact = TenantContext.callAs(TENANT, () -> contacts.findFirstByPhoneNormalized("919900000111")).orElseThrow();
         assertThat(contact.getPhone()).isEqualTo("+919900000111");
         assertThat(contact.getName()).isEqualTo("Ravi Kumar");
+        // The first message is the customer's consent, at the (fixed) time it was handled
+        assertThat(contact.getConsentAt()).isEqualTo(com.kvs.crm.TestClockConfig.MONDAY_11_IST);
 
         Deal lead = TenantContext.callAs(TENANT, () -> deals.findAll()).get(0);
         assertThat(lead.getStatus()).isEqualTo("open");
@@ -154,6 +156,18 @@ class WhatsAppInboundIT {
         assertThat(count("messages")).isEqualTo(2);
         assertThat(count("deals")).isEqualTo(1);
         assertThat(jdbc.queryForObject("SELECT unread_count FROM " + SCHEMA + ".conversations", Integer.class)).isEqualTo(2);
+    }
+
+    @Test
+    void consentKeepsTheTimeOfTheFirstMessage() throws Exception {
+        runJob(store(message("wamid.K1", "919900000111", "Ravi Kumar", "Hi")));
+        java.time.Instant first = java.time.Instant.parse("2026-01-01T00:00:00Z");
+        jdbc.update("UPDATE " + SCHEMA + ".contacts SET consent_at = ?", java.sql.Timestamp.from(first));
+
+        runJob(store(message("wamid.K2", "919900000111", "Ravi Kumar", "Still there?")));
+
+        assertThat(jdbc.queryForObject("SELECT consent_at FROM " + SCHEMA + ".contacts", java.sql.Timestamp.class).toInstant())
+                .isEqualTo(first);
     }
 
     @Test

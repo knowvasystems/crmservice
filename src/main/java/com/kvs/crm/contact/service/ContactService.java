@@ -40,6 +40,17 @@ public class ContactService {
         return contacts.save(contact);
     }
 
+    /**
+     * Records consent the first time the customer writes to us on WhatsApp. Later messages keep the first time. Calls
+     * don't count: a phone call is not a written opt-in.
+     */
+    public void recordConsent(Contact contact, Instant at) {
+        if (contact.getConsentAt() == null) {
+            contact.setConsentAt(at);
+            contacts.save(contact);
+        }
+    }
+
     private static String blankToNull(String s) {
         return s == null || s.isBlank() ? null : s;
     }
