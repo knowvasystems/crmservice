@@ -6,6 +6,7 @@ import com.kvs.crm.channel.service.TemplateService;
 import com.kvs.crm.channel.service.WhatsAppClient;
 import com.kvs.crm.routing.service.RoutingEngine;
 import com.kvs.crm.sales.service.LeadService;
+import com.kvs.crm.web.ApiException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -134,7 +135,11 @@ public class OutboundMessageService {
         if (template == null) {
             throw new UnknownTemplateException();
         }
-        TemplateService.Filled filled = templates.fill(template, sources(conversationId, row.contactId(), caller));
+        Map<String, String> sources = sources(conversationId, row.contactId(), caller);
+        if (templates.needsAppointment(template, sources)) {
+            throw ApiException.badRequest("no_appointment", "This lead has no appointment coming up, so this template can't be sent");
+        }
+        TemplateService.Filled filled = templates.fill(template, sources);
         String to = digits(row.phone());
         String metaMessageId = whatsapp.sendTemplate(phoneNumberId, to, template.name(), template.language(), filled.params());
         return tx.execute(status -> store(conversationId, phoneNumberId, caller.id(), "template", filled.preview(), metaMessageId, now,
@@ -177,6 +182,15 @@ public class OutboundMessageService {
                         + "WHERE d.conversation_id = ? ORDER BY d.created_at DESC LIMIT 1", String.class, conversationId)));
         out.put("BUSINESS_NAME", first(jdbc.queryForList(
                 "SELECT display_name FROM common.tenant_schemas WHERE tenant_id = ?", String.class, tenant())));
+        // The next booked or confirmed appointment of this lead's deals: its time and reference for the message
+        List<Map<String, Object>> next = jdbc.queryForList(
+                "SELECT a.id, a.start_at FROM appointment a JOIN deals d ON d.id = a.deal_id "
+                        + "WHERE d.conversation_id = ? AND a.status IN ('BOOKED','CONFIRMED') AND a.start_at >= ? "
+                        + "ORDER BY a.start_at LIMIT 1", conversationId, Timestamp.from(clock.instant()));
+        if (!next.isEmpty()) {
+            out.put("APPOINTMENT_DATETIME", TemplateService.appointmentDateTime(((Timestamp) next.get(0).get("start_at")).toInstant()));
+            out.put("APPOINTMENT_REF", TemplateService.appointmentRef((UUID) next.get(0).get("id")));
+        }
         return out;
     }
 

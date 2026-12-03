@@ -36,6 +36,9 @@ public class TemplateController {
     public record SyncResult(int seen) {
     }
 
+    public record VariablesBody(List<TemplateService.Variable> variables) {
+    }
+
     private final TemplateService templates;
     private final CurrentUser currentUser;
 
@@ -70,6 +73,12 @@ public class TemplateController {
         // Reading Meta is a manager's job, so the check comes first; the sync itself is the same for both
         templates.list(caller);
         return new SyncResult(templates.syncTenant());
+    }
+
+    /** Sets where an approved template's {{n}} variables come from (plan 14). Meta's text is not changed. */
+    @PutMapping("/{id}/variables")
+    public Template variables(@PathVariable UUID id, @RequestBody VariablesBody body, Principal principal) {
+        return templates.setVariables(currentUser.require(principal), id, body.variables() == null ? List.of() : body.variables());
     }
 
     @PutMapping("/{id}/enabled")

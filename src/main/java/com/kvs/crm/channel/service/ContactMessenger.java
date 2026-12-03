@@ -6,9 +6,9 @@ import org.springframework.stereotype.Service;
 
 import java.sql.Timestamp;
 import java.time.Instant;
-import java.util.Objects;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 
 /**
@@ -21,11 +21,13 @@ public class ContactMessenger {
     private final JdbcTemplate jdbc;
     private final WhatsAppClient whatsapp;
     private final SendingNumber sendingNumber;
+    private final TemplateService templates;
 
-    public ContactMessenger(JdbcTemplate jdbc, WhatsAppClient whatsapp, SendingNumber sendingNumber) {
+    public ContactMessenger(JdbcTemplate jdbc, WhatsAppClient whatsapp, SendingNumber sendingNumber, TemplateService templates) {
         this.jdbc = jdbc;
         this.whatsapp = whatsapp;
         this.sendingNumber = sendingNumber;
+        this.templates = templates;
     }
 
     public String sendText(UUID contactId, String body) {
@@ -88,10 +90,20 @@ public class ContactMessenger {
         return metaId;
     }
 
-    /** Sends an approved template and stores its text in the contact's conversation. shownText is what the customer reads. */
-    public String sendTemplateRecorded(UUID contactId, String name, List<String> params, String shownText, Instant now) {
+    /**
+     * The approved template with this name, on the WABA of the number the contact's message goes from, or empty when
+     * Meta has not approved it. Any enabled state counts: a system message such as a booking is not a rep's pop-up choice.
+     */
+    public Optional<TemplateService.Template> approvedTemplate(UUID contactId, String name) {
         Target target = target(contactId);
-        String metaId = whatsapp.sendTemplate(target.phoneNumberId(), target.to(), name, "en", params);
+        String waba = templates.wabaOf(target.phoneNumberId());
+        return waba == null ? Optional.empty() : templates.approvedNamed(waba, name, "en");
+    }
+
+    /** Sends an approved template and stores its text in the contact's conversation. shownText is what the customer reads. */
+    public String sendTemplateRecorded(UUID contactId, TemplateService.Template template, List<String> params, String shownText, Instant now) {
+        Target target = target(contactId);
+        String metaId = whatsapp.sendTemplate(target.phoneNumberId(), target.to(), template.name(), template.language(), params);
         recordIfConversation(target, "template", shownText, metaId, now);
         return metaId;
     }

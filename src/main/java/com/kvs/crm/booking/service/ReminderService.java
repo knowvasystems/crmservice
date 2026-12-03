@@ -68,8 +68,7 @@ public class ReminderService {
             UUID dealId = (UUID) row.get("dealId");
             String doctor = (String) row.get("doctor");
             Instant startAt = ((Timestamp) row.get("startAt")).toInstant();
-            boolean ok = notifier.send(contactId, "appointment_reminder",
-                    List.of(notifier.greeting(contactId), doctor, notifier.when(startAt)));
+            boolean ok = notifier.send(BookingNotifier.Use.REMINDER, new BookingNotifier.Booking(contactId, id, doctor, startAt));
             jdbc.update("UPDATE appointment SET " + column + " = ? WHERE id = ?", Timestamp.from(now), id);
             if (ok) {
                 sent++;

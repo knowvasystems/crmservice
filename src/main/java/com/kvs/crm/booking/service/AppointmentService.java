@@ -4,6 +4,8 @@ import com.fasterxml.jackson.annotation.JsonProperty;
 import com.kvs.core.tenancy.TenantContext;
 import com.kvs.crm.auth.service.LeadAccess;
 import com.kvs.crm.auth.service.UserDirectory.UserRef;
+import com.kvs.crm.booking.service.BookingNotifier.Booking;
+import com.kvs.crm.booking.service.BookingNotifier.Use;
 import com.kvs.crm.booking.service.SlotService.DoctorTerms;
 import com.kvs.crm.notification.service.LiveEvent;
 import com.kvs.crm.routing.service.BusinessHours;
@@ -90,7 +92,7 @@ public class AppointmentService {
         outcomes.appointmentBooked(r.dealId(), doctor.speciality(), r.startAt(), now);
         publishChange(tenant, r.dealId(), "appointment.booked", id, "BOOKED");
         if (Boolean.TRUE.equals(r.notifyCustomer())) {
-            confirm(tenant, id, contactId, doctor, r.startAt(), now);
+            confirm(Use.CONFIRMATION, tenant, id, contactId, doctor, r.startAt(), now);
         }
         return id;
     }
@@ -118,7 +120,7 @@ public class AppointmentService {
         outcomes.appointmentBooked(old.dealId(), doctor.speciality(), r.startAt(), now);
         publishChange(tenant, old.dealId(), "appointment.changed", id, "RESCHEDULED");
         if (Boolean.TRUE.equals(r.notifyCustomer())) {
-            confirm(tenant, id, contactId, doctor, r.startAt(), now);
+            confirm(Use.RESCHEDULED, tenant, id, contactId, doctor, r.startAt(), now);
         }
         return id;
     }
@@ -156,10 +158,9 @@ public class AppointmentService {
             UUID contactId = jdbc.queryForObject("SELECT contact_id FROM appointment WHERE id = ?", UUID.class, appointmentId);
             Instant startAt = jdbc.queryForObject("SELECT start_at FROM appointment WHERE id = ?", Timestamp.class, appointmentId).toInstant();
             String doctorName = jdbc.queryForObject("SELECT name FROM doctor WHERE id = ?", String.class, appt.doctorId());
-            String failure = notifier.failure(contactId, "appointment_cancelled",
-                    List.of(notifier.greeting(contactId), doctorName, notifier.when(startAt)));
+            String failure = notifier.failure(Use.CANCELLED, new Booking(contactId, appointmentId, doctorName, startAt));
             if (failure != null) {
-                event(tenant, appointmentId, "NOTIFY_FAILED", null, "appointment_cancelled: " + failure, now);
+                event(tenant, appointmentId, "NOTIFY_FAILED", null, notifier.templateName(Use.CANCELLED) + ": " + failure, now);
             }
         }
         publishChange(tenant, appt.dealId(), "appointment.changed", appointmentId, target);
@@ -221,10 +222,9 @@ public class AppointmentService {
             event(tenant, id, "CANCELLED", null, "Lead closed", now);
             Instant at = ((java.sql.Timestamp) row.get("startAt")).toInstant();
             String doctorName = jdbc.queryForObject("SELECT name FROM doctor WHERE id = ?", String.class, row.get("doctorId"));
-            boolean sent = notifier.send(contactId, "appointment_cancelled",
-                    List.of(notifier.greeting(contactId), doctorName, notifier.when(at)));
-            if (!sent) {
-                event(tenant, id, "NOTIFY_FAILED", null, "appointment_cancelled", now);
+            String failure = notifier.failure(Use.CANCELLED, new Booking(contactId, id, doctorName, at));
+            if (failure != null) {
+                event(tenant, id, "NOTIFY_FAILED", null, notifier.templateName(Use.CANCELLED) + ": " + failure, now);
             }
         }
     }
@@ -306,11 +306,10 @@ public class AppointmentService {
         return false;
     }
 
-    private void confirm(String tenant, UUID id, UUID contactId, DoctorTerms doctor, Instant startAt, Instant now) {
-        String failure = notifier.failure(contactId, "appointment_confirmation",
-                List.of(notifier.greeting(contactId), doctor.name(), notifier.when(startAt), notifier.clinic()));
+    private void confirm(Use use, String tenant, UUID id, UUID contactId, DoctorTerms doctor, Instant startAt, Instant now) {
+        String failure = notifier.failure(use, new Booking(contactId, id, doctor.name(), startAt));
         if (failure != null) {
-            event(tenant, id, "NOTIFY_FAILED", null, "appointment_confirmation: " + failure, now);
+            event(tenant, id, "NOTIFY_FAILED", null, notifier.templateName(use) + ": " + failure, now);
         }
     }
 
