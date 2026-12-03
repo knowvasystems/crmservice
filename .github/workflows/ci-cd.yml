@@ -64,9 +64,33 @@ jobs:
     name: Run Tests
     needs: build
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: testpassword
+          POSTGRES_DB: wacrm_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
+
+      - name: Initialize Test Database Schema
+        env:
+          PGPASSWORD: testpassword
+        run: |
+          sudo apt-get update && sudo apt-get install -y postgresql-client
+          psql -h localhost -U postgres -d wacrm_test -v ON_ERROR_STOP=1 -f .github/ci-db/01_common_schema.sql
+          sed 's/__TENANT_ID__/b7e2c0a4-6f1d-4a3e-9c5b-0a0c0ac0ffee/g' .github/ci-db/02_common_data.sql | psql -h localhost -U postgres -d wacrm_test -v ON_ERROR_STOP=1
+          sed -e 's/__TENANT_SCHEMA__/acmedata/g' -e 's/__TENANT_ID__/b7e2c0a4-6f1d-4a3e-9c5b-0a0c0ac0ffee/g' .github/ci-db/03_tenant_schema.sql | psql -h localhost -U postgres -d wacrm_test -v ON_ERROR_STOP=1
+          psql -h localhost -U postgres -d wacrm_test -v ON_ERROR_STOP=1 -c "ALTER DATABASE wacrm_test SET search_path TO common;"
 
       - name: Set up JDK 21
         uses: actions/setup-java@v4
@@ -82,6 +106,7 @@ jobs:
 
       - name: Run Tests
         env:
+          DB_PASSWORD: testpassword
           GPR_URL: https://maven.pkg.github.com/nextgenschoolerp/coreservice
           GPR_USER: ${{ secrets.GPR_USER || secrets.GPR_ACTOR || github.actor }}
           GPR_TOKEN: ${{ secrets.GPR_TOKEN || secrets.GITHUB_TOKEN }}

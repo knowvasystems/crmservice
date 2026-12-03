@@ -1,0 +1,685 @@
+-- =====================================================================================================
+-- CRM (wacrm) - tenant schema template. deploy-crm-db.ps1 replaces __TENANT_SCHEMA__ (e.g. acmedata)
+-- and __TENANT_ID__ (the tenant uuid) before running it. Run once per schema; re-running fails on the existing tables (add a migration instead).
+-- The table list is from docs/plans/03-data-model.md; ms-messaging's job table is copied from School ERP.
+-- =====================================================================================================
+CREATE SCHEMA IF NOT EXISTS __TENANT_SCHEMA__;
+SET search_path TO __TENANT_SCHEMA__, common, public;
+
+-- Copy ms-messaging's job table from School ERP's database/master/03_tenant_schema.sql (__TENANT_SCHEMA__.job).
+
+-- ===== branches (docs/plans/10-multiple-numbers.md): a hospital or location of the tenant, a row, not a schema =====
+CREATE TABLE branch (
+    id          uuid         PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id   varchar(100) NOT NULL,
+    code        text         NOT NULL UNIQUE,      -- short code, e.g. 'MAIN', 'ANDHERI'
+    name        text         NOT NULL,             -- shown on screens and in templates
+    address     text,
+    active      boolean      NOT NULL DEFAULT true,
+    created_at  timestamptz  NOT NULL DEFAULT now()
+);
+
+-- The branches a rep or manager works at. Admins see every branch and need no rows here.
+CREATE TABLE user_branch (
+    user_id     uuid         NOT NULL REFERENCES common.users(id),
+    branch_id   uuid         NOT NULL REFERENCES branch(id),
+    tenant_id   varchar(100) NOT NULL,
+    PRIMARY KEY (user_id, branch_id)
+);
+CREATE INDEX ix_user_branch_branch ON user_branch(branch_id);
+
+-- ===== routing: reps =====
+CREATE TABLE rep_profile (
+    user_id             uuid         PRIMARY KEY REFERENCES common.users(id),
+    tenant_id           varchar(100) NOT NULL,
+    max_active_leads    int          NOT NULL DEFAULT 30 CHECK (max_active_leads > 0),
+    max_new_per_hour    int          NOT NULL DEFAULT 8  CHECK (max_new_per_hour > 0),
+    weight              numeric(3,2) NOT NULL DEFAULT 1.00 CHECK (weight > 0 AND weight <= 2),
+    status              text         NOT NULL DEFAULT 'OFFLINE'
+                        CHECK (status IN ('ONLINE','BREAK','OFFLINE','LEAVE')),
+    status_changed_at   timestamptz  NOT NULL DEFAULT now(),
+    last_seen_at        timestamptz,
+    last_assigned_at    timestamptz
+);
+
+CREATE TABLE rep_shift (
+    id           uuid         PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id    varchar(100) NOT NULL,
+    user_id      uuid         NOT NULL REFERENCES common.users(id),
+    day_of_week  smallint     NOT NULL CHECK (day_of_week BETWEEN 1 AND 7),  -- 1 = Monday (ISO)
+    start_time   time         NOT NULL,
+    end_time     time         NOT NULL CHECK (end_time > start_time)
+);
+CREATE INDEX ix_rep_shift_user ON rep_shift(user_id, day_of_week);
+
+CREATE TABLE skill (
+    id         uuid         PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id  varchar(100) NOT NULL,
+    type       text         NOT NULL CHECK (type IN ('LANGUAGE','PRODUCT','REGION')),
+    code       text         NOT NULL,             -- e.g. 'hi', 'product-a', 'south'
+    label      text         NOT NULL,
+    UNIQUE (type, code)
+);
+
+CREATE TABLE rep_skill (
+    user_id    uuid         NOT NULL REFERENCES common.users(id),
+    skill_id   uuid         NOT NULL REFERENCES skill(id),
+    tenant_id  varchar(100) NOT NULL,
+    PRIMARY KEY (user_id, skill_id)
+);
+
+-- ===== contact (wacrm names) =====
+CREATE TABLE contacts (
+    id                uuid         PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id         varchar(100) NOT NULL,
+    phone             text         NOT NULL DEFAULT '',   -- E.164; '' when Meta sends only a username ID
+    phone_normalized  text GENERATED ALWAYS AS (regexp_replace(phone, '\D', '', 'g')) STORED,  -- as in wacrm
+    wa_user_id        text,                               -- WhatsApp business-scoped user ID, when sent
+    name              text,                               -- WhatsApp profile name, editable
+    email             text,
+    city              text,                               -- lead routing addition
+    language          text,                               -- lead routing addition: a skill code
+    consent_at        timestamptz,                        -- first inbound message = consent to be contacted
+    created_at        timestamptz  NOT NULL DEFAULT now(),
+    updated_at        timestamptz  NOT NULL DEFAULT now(),
+    CHECK (phone <> '' OR wa_user_id IS NOT NULL)
+);
+CREATE UNIQUE INDEX ux_contacts_phone      ON contacts(phone_normalized) WHERE phone_normalized <> '';
+CREATE UNIQUE INDEX ux_contacts_wa_user_id ON contacts(wa_user_id)       WHERE wa_user_id IS NOT NULL;
+
+-- ===== inbox (wacrm names) =====
+CREATE TABLE conversations (
+    id                 uuid         PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id          varchar(100) NOT NULL,
+    contact_id         uuid         NOT NULL REFERENCES contacts(id),          -- one conversation per contact per branch
+    branch_id          uuid         NOT NULL REFERENCES branch(id),
+    status             text         NOT NULL DEFAULT 'open' CHECK (status IN ('open','pending','closed')),
+    assigned_agent_id  uuid         REFERENCES common.users(id),               -- set together with the lead's owner
+    last_message_text  text,
+    last_message_at    timestamptz,
+    unread_count       int          NOT NULL DEFAULT 0,
+    first_inbound_at   timestamptz,
+    last_inbound_at    timestamptz,                                            -- drives the 24 h window
+    last_reply_at      timestamptz,
+    phone_number_id    text,                                                   -- the WhatsApp number the customer last wrote to; replies go out from it
+    closed_at          timestamptz,
+    created_at         timestamptz  NOT NULL DEFAULT now(),
+    updated_at         timestamptz  NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX ux_conversations_contact_branch ON conversations(contact_id, branch_id);
+CREATE INDEX ix_conversations_agent ON conversations(assigned_agent_id, last_message_at DESC);
+
+CREATE TABLE messages (
+    id                    uuid         PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id             varchar(100) NOT NULL,
+    conversation_id       uuid         NOT NULL REFERENCES conversations(id),
+    phone_number_id       text,                     -- the business number this message went through (or arrived on)
+    sender_type           text         NOT NULL CHECK (sender_type IN ('customer','agent','bot')),
+    sender_id             uuid         REFERENCES common.users(id),     -- the rep; NULL for customer or bot
+    content_type          text         NOT NULL DEFAULT 'text'
+        CHECK (content_type IN ('text','image','document','audio','video','location','template','interactive')),
+    content_text          text,
+    media_url             text,                     -- MVP: our media link for the Meta media ID
+    media_type            text,
+    template_name         text,
+    interactive_payload   jsonb,                    -- the buttons or list we sent
+    interactive_reply_id  text,                     -- the button or row the customer picked
+    message_id            text         UNIQUE,      -- Meta's message ID: idempotency and status updates
+    status                text         NOT NULL DEFAULT 'sent'
+        CHECK (status IN ('sending','sent','delivered','read','failed')),
+    error_code            int,
+    error_title           text,
+    error_details         text,
+    created_at            timestamptz  NOT NULL DEFAULT now()
+);
+CREATE INDEX ix_messages_conversation ON messages(conversation_id, created_at);
+
+-- ===== sales: the Leads pipeline (wacrm names) =====
+CREATE TABLE pipelines (
+    id          uuid         PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id   varchar(100) NOT NULL,
+    code        text         UNIQUE,                 -- 'LEADS' (addition: code finds the pipeline by it)
+    name        text         NOT NULL,
+    created_at  timestamptz  NOT NULL DEFAULT now()
+);
+
+CREATE TABLE pipeline_stages (
+    id           uuid         PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id    varchar(100) NOT NULL,
+    pipeline_id  uuid         NOT NULL REFERENCES pipelines(id),
+    code         text         NOT NULL,              -- NEW, CONTACTED, QUALIFIED, FOLLOW_UP (addition)
+    name         text         NOT NULL,
+    position     int          NOT NULL DEFAULT 0,
+    color        text         NOT NULL DEFAULT '#3b82f6',
+    created_at   timestamptz  NOT NULL DEFAULT now(),
+    UNIQUE (pipeline_id, code)
+);
+
+CREATE TABLE lost_reason (
+    code       text         PRIMARY KEY,             -- PRICE, NO_RESPONSE, BOUGHT_ELSEWHERE, NOT_ELIGIBLE, OTHER
+    tenant_id  varchar(100) NOT NULL,
+    label      text         NOT NULL,
+    active     boolean      NOT NULL DEFAULT true
+);
+
+CREATE TABLE deals (                                 -- a lead is a deal in the LEADS pipeline
+    id                 uuid          PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id          varchar(100)  NOT NULL,
+    pipeline_id        uuid          NOT NULL REFERENCES pipelines(id),
+    stage_id           uuid          NOT NULL REFERENCES pipeline_stages(id),
+    contact_id         uuid          NOT NULL REFERENCES contacts(id),
+    conversation_id    uuid          REFERENCES conversations(id),
+    branch_id          uuid          NOT NULL REFERENCES branch(id),   -- the branch the lead came in on; its routing pool is that branch's reps
+    entry_number       text,         -- the WhatsApp phone_number_id, or the ExoPhone in E.164, it came in on
+    title              text          NOT NULL,       -- e.g. "Ravi Kumar · Product A"
+    value              numeric(12,2) NOT NULL DEFAULT 0,
+    currency           text          NOT NULL DEFAULT 'INR',
+    notes              text,
+    status             text          NOT NULL DEFAULT 'open' CHECK (status IN ('open','won','lost')),
+    assigned_to        uuid          REFERENCES common.users(id),    -- the owner; NULL = queued
+    -- lead additions
+    channel            text          NOT NULL CHECK (channel IN ('WHATSAPP','CALL','MANUAL')),
+    source             text,                         -- 'ctwa_ad:<ad_id>', 'website', 'old_number:<n>', ...
+    product            text,                         -- skill code
+    quantity           integer       CONSTRAINT ck_deals_quantity CHECK (quantity IS NULL OR quantity BETWEEN 1 AND 9999),  -- product leads
+    size               text,                         -- product leads: the size asked for
+    delivery_address   text,                         -- product leads: where the order goes
+    lost_reason        text          REFERENCES lost_reason(code),
+    first_response_at  timestamptz,
+    next_follow_up_at  timestamptz,
+    closed_at          timestamptz,
+    created_at         timestamptz   NOT NULL DEFAULT now(),
+    updated_at         timestamptz   NOT NULL DEFAULT now(),
+    version            int           NOT NULL DEFAULT 0,             -- optimistic locking
+    CHECK (status <> 'lost' OR lost_reason IS NOT NULL)
+);
+-- At most one open deal per contact, per pipeline and per branch: the "one open lead per contact per branch" rule
+CREATE UNIQUE INDEX ux_deals_one_open_per_contact ON deals(pipeline_id, contact_id, branch_id) WHERE status = 'open';
+CREATE INDEX ix_deals_branch_status ON deals(branch_id, status);
+CREATE INDEX ix_deals_owner_status ON deals(assigned_to, status);
+CREATE INDEX ix_deals_contact      ON deals(contact_id, created_at DESC);
+
+CREATE TABLE task (
+    id          uuid         PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id   varchar(100) NOT NULL,
+    deal_id     uuid         NOT NULL REFERENCES deals(id),
+    owner_id    uuid         REFERENCES common.users(id),
+    type        text         NOT NULL CHECK (type IN ('CALLBACK','FOLLOW_UP')),
+    due_at      timestamptz  NOT NULL,
+    done_at     timestamptz,
+    created_at  timestamptz  NOT NULL DEFAULT now()
+);
+CREATE INDEX ix_task_owner_due ON task(owner_id, due_at) WHERE done_at IS NULL;
+
+-- ===== routing: state and history per lead =====
+CREATE TABLE lead_routing (
+    deal_id            uuid         PRIMARY KEY REFERENCES deals(id),
+    tenant_id          varchar(100) NOT NULL,
+    assigned_at        timestamptz,
+    sla_due_at         timestamptz,                  -- first-reply deadline; NULL once answered or closed
+    reroute_count      int          NOT NULL DEFAULT 0,
+    escalated          boolean      NOT NULL DEFAULT false,
+    queued_at          timestamptz,                  -- set while the lead waits in the queue
+    queued_alert_sent  boolean      NOT NULL DEFAULT false
+);
+CREATE INDEX ix_lead_routing_sla      ON lead_routing(sla_due_at) WHERE sla_due_at IS NOT NULL;
+CREATE INDEX ix_lead_routing_queue    ON lead_routing(queued_at)  WHERE queued_at IS NOT NULL;
+CREATE INDEX ix_lead_routing_assigned ON lead_routing(assigned_at);
+
+CREATE TABLE assignment (
+    id             uuid         PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id      varchar(100) NOT NULL,
+    deal_id        uuid         NOT NULL REFERENCES deals(id),
+    from_user_id   uuid         REFERENCES common.users(id),
+    to_user_id     uuid         REFERENCES common.users(id),     -- NULL = sent to the queue
+    reason         text         NOT NULL
+        CHECK (reason IN ('NEW','STICKY','SLA_REROUTE','MANUAL','QUEUE_DRAIN','CALL_ANSWERED','QUEUED','ESCALATED')),
+    load_snapshot  jsonb,                                         -- scores of candidates, for auditing fairness
+    created_by     uuid         REFERENCES common.users(id),     -- NULL = system
+    note           text,
+    created_at     timestamptz  NOT NULL DEFAULT now()
+);
+CREATE INDEX ix_assignment_deal ON assignment(deal_id, created_at);
+
+CREATE TABLE alert (
+    id          uuid         PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id   varchar(100) NOT NULL,
+    type        text         NOT NULL CHECK (type IN ('QUEUE_WAIT','ESCALATION','INTEGRATION_ERROR')),
+    deal_id     uuid         REFERENCES deals(id),
+    message     text         NOT NULL,
+    acked_by    uuid         REFERENCES common.users(id),
+    acked_at    timestamptz,
+    created_at  timestamptz  NOT NULL DEFAULT now()
+);
+
+-- ===== channel: calls and raw webhooks =====
+CREATE TABLE call_log (
+    id               uuid         PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id        varchar(100) NOT NULL,
+    deal_id          uuid         REFERENCES deals(id),
+    contact_id       uuid         NOT NULL REFERENCES contacts(id),
+    exotel_call_sid  text         NOT NULL UNIQUE,
+    from_e164        text         NOT NULL,
+    answered_by      uuid         REFERENCES common.users(id),
+    dial_status      text,                            -- completed, no-answer, busy, failed
+    duration_sec     int,
+    recording_url    text,
+    started_at       timestamptz  NOT NULL DEFAULT now()
+);
+
+CREATE TABLE webhook_event (
+    id            uuid         PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id     varchar(100) NOT NULL,
+    source        text         NOT NULL CHECK (source IN ('WHATSAPP','EXOTEL')),
+    payload       jsonb        NOT NULL,
+    received_at   timestamptz  NOT NULL DEFAULT now(),
+    processed_at  timestamptz,
+    error         text
+);
+CREATE INDEX ix_webhook_unprocessed ON webhook_event(received_at) WHERE processed_at IS NULL;
+
+-- ===== automation: the 2-question bot (a flow replaces it in the platform) =====
+CREATE TABLE bot_session (
+    contact_id  uuid         PRIMARY KEY REFERENCES contacts(id),
+    tenant_id   varchar(100) NOT NULL,
+    deal_id     uuid         NOT NULL REFERENCES deals(id),
+    step        text         NOT NULL,                -- ASK_LANGUAGE, ASK_PRODUCT, ASK_BRANCH, DONE
+    answers     jsonb        NOT NULL DEFAULT '{}'::jsonb,
+    started_at  timestamptz  NOT NULL DEFAULT now(),
+    updated_at  timestamptz  NOT NULL DEFAULT now()
+);
+
+-- The bot's questions and button labels, editable by an admin. One row per tenant; without it the built-in texts apply.
+CREATE TABLE IF NOT EXISTS bot_settings (
+    tenant_id          varchar(100) PRIMARY KEY,
+    language_question  text         NOT NULL,
+    label_english      text         NOT NULL,
+    label_hindi        text         NOT NULL,
+    label_other        text         NOT NULL,
+    product_question   text         NOT NULL,
+    branch_question    text,                          -- asked when the tenant has 2+ active branches; NULL = the built-in text
+    updated_at         timestamptz  NOT NULL DEFAULT now(),
+    updated_by         text
+);
+
+-- ===== automation: WhatsApp flows (plan 16). The bot becomes the "Lead intake" flow. =====
+-- Which engine answers a new lead: the fixed bot (BOT, the default without a row) or the flows (FLOW)
+CREATE TABLE IF NOT EXISTS flow_settings (
+    tenant_id   varchar(100) PRIMARY KEY,
+    engine      text         NOT NULL DEFAULT 'BOT' CHECK (engine IN ('BOT', 'FLOW')),
+    updated_at  timestamptz  NOT NULL DEFAULT now(),
+    updated_by  uuid
+);
+
+CREATE TABLE IF NOT EXISTS flow (
+    id               uuid         PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id        varchar(100) NOT NULL,
+    name             text         NOT NULL,
+    description      text,
+    status           text         NOT NULL DEFAULT 'DRAFT' CHECK (status IN ('DRAFT', 'ACTIVE', 'ARCHIVED')),
+    trigger_type     text         NOT NULL CHECK (trigger_type IN ('NEW_LEAD', 'KEYWORD', 'MANUAL', 'TEMPLATE_REPLY')),
+    trigger_config   jsonb        NOT NULL DEFAULT '{}',
+    branch_id        uuid         REFERENCES branch(id),   -- NULL = every branch
+    entry_node_key   text,                                 -- required to activate
+    fallback_policy  jsonb        NOT NULL DEFAULT '{"onUnknownReply":"REPROMPT","maxReprompts":2,"timeoutMinutes":2,"onExhaust":"ROUTE"}',
+    version          int          NOT NULL DEFAULT 1,
+    run_count        int          NOT NULL DEFAULT 0,
+    last_run_at      timestamptz,
+    created_by       uuid,
+    updated_by       uuid,
+    created_at       timestamptz  NOT NULL DEFAULT now(),
+    updated_at       timestamptz  NOT NULL DEFAULT now()
+);
+-- At most one active new-lead flow per branch, and one for every branch
+CREATE UNIQUE INDEX IF NOT EXISTS ux_flow_new_lead ON flow (COALESCE(branch_id, '00000000-0000-0000-0000-000000000000'::uuid))
+    WHERE status = 'ACTIVE' AND trigger_type = 'NEW_LEAD';
+
+-- The steps of a flow. Edges live in config (next, true_next, each button's next), by node_key.
+CREATE TABLE IF NOT EXISTS flow_node (
+    id          uuid  PRIMARY KEY DEFAULT gen_random_uuid(),
+    flow_id     uuid  NOT NULL REFERENCES flow(id) ON DELETE CASCADE,
+    node_key    text  NOT NULL CHECK (node_key ~ '^[a-z0-9_]{1,40}$'),
+    node_type   text  NOT NULL CHECK (node_type IN ('start', 'send_message', 'send_buttons', 'send_list', 'condition',
+                                                   'set_field', 'route', 'end')),
+    config      jsonb NOT NULL DEFAULT '{}',
+    position_x  int   NOT NULL DEFAULT 0,   -- for the canvas (plan 16, Phase 4)
+    position_y  int   NOT NULL DEFAULT 0,
+    UNIQUE (flow_id, node_key)
+);
+
+-- One customer going through a flow. At most one ACTIVE run per contact.
+CREATE TABLE IF NOT EXISTS flow_run (
+    id                uuid         PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id         varchar(100) NOT NULL,
+    flow_id           uuid         NOT NULL REFERENCES flow(id),
+    flow_version      int          NOT NULL,
+    contact_id        uuid         NOT NULL REFERENCES contacts(id),
+    deal_id           uuid         REFERENCES deals(id),
+    status            text         NOT NULL DEFAULT 'ACTIVE' CHECK (status IN
+                      ('ACTIVE', 'COMPLETED', 'ROUTED', 'TIMED_OUT', 'TAKEN_OVER', 'FAILED')),
+    current_node_key  text,
+    vars              jsonb        NOT NULL DEFAULT '{}',
+    reprompt_count    int          NOT NULL DEFAULT 0,
+    started_at        timestamptz  NOT NULL DEFAULT now(),
+    last_advanced_at  timestamptz  NOT NULL DEFAULT now(),
+    ended_at          timestamptz,
+    end_reason        text
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_flow_run_active ON flow_run(contact_id) WHERE status = 'ACTIVE';
+CREATE INDEX IF NOT EXISTS ix_flow_run_waiting ON flow_run(last_advanced_at) WHERE status = 'ACTIVE';
+CREATE INDEX IF NOT EXISTS ix_flow_run_flow ON flow_run(flow_id, started_at DESC);
+CREATE INDEX IF NOT EXISTS ix_flow_run_deal ON flow_run(deal_id) WHERE status = 'ACTIVE';
+
+-- What happened in a run, in order: for the run history (plan 16, Phase 2)
+CREATE TABLE IF NOT EXISTS flow_run_event (
+    id          bigserial   PRIMARY KEY,
+    run_id      uuid        NOT NULL REFERENCES flow_run(id) ON DELETE CASCADE,
+    event_type  text        NOT NULL,   -- STARTED, SENT, SKIPPED, REPLY, FALLBACK, TIMEOUT, ROUTED, COMPLETED, TAKEN_OVER, ERROR
+    node_key    text,
+    payload     jsonb       NOT NULL DEFAULT '{}',
+    created_at  timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS ix_flow_run_event_run ON flow_run_event(run_id, created_at);
+
+-- How long a signed-in user may be idle before the web app signs them out. An admin sets it on Settings > Session.
+-- Without a row the default (30 minutes) applies.
+CREATE TABLE IF NOT EXISTS session_settings (
+    tenant_id     varchar(100) PRIMARY KEY,
+    idle_minutes  int          NOT NULL CHECK (idle_minutes BETWEEN 5 AND 480),
+    updated_at    timestamptz  NOT NULL DEFAULT now(),
+    updated_by    text
+);
+
+-- WhatsApp voice calls (plan 11): one row per call Meta tells us about
+CREATE TABLE IF NOT EXISTS whatsapp_call (
+    id               text         PRIMARY KEY,                       -- Meta's call id
+    tenant_id        varchar(100) NOT NULL,
+    deal_id          uuid         REFERENCES deals(id),
+    conversation_id  uuid         REFERENCES conversations(id),
+    contact_id       uuid         NOT NULL REFERENCES contacts(id),
+    phone_number_id  text         NOT NULL,                          -- our business number the call is on
+    direction        text         NOT NULL CHECK (direction IN ('USER_INITIATED','BUSINESS_INITIATED')),
+    status           text         NOT NULL CHECK (status IN ('RINGING','ANSWERED','ENDED','MISSED','DECLINED','FAILED')),
+    offer_sdp        text,                                           -- the customer's SDP offer, until answered
+    answered_by      uuid         REFERENCES common.users(id),
+    created_at       timestamptz  NOT NULL DEFAULT now(),
+    answered_at      timestamptz,
+    ended_at         timestamptz,
+    duration_sec     int,
+    error            text
+);
+CREATE INDEX IF NOT EXISTS ix_whatsapp_call_deal ON whatsapp_call(deal_id, created_at);
+CREATE INDEX IF NOT EXISTS ix_whatsapp_call_ringing ON whatsapp_call(status) WHERE status = 'RINGING';
+
+-- ===== Rows every tenant needs =====
+-- The LEADS pipeline with stages NEW (position 1), CONTACTED (2), QUALIFIED (3), FOLLOW_UP (4),
+-- and the lost reasons PRICE, NO_RESPONSE, BOUGHT_ELSEWHERE, NOT_ELIGIBLE, OTHER.
+-- tenant_id is the placeholder __TENANT_ID__, which the deploy script replaces like __TENANT_SCHEMA__.
+
+-- ===== ms-messaging job queue (copied from School ERP's 03_tenant_schema.sql) =====
+CREATE TABLE IF NOT EXISTS __TENANT_SCHEMA__.job (
+    job_id uuid NOT NULL,
+    tenant_id character varying(100),
+    job_type character varying(100) NOT NULL,
+    idempotency_key character varying(200),
+    status character varying(20) NOT NULL,
+    attempts integer NOT NULL DEFAULT 0,
+    max_attempts integer NOT NULL DEFAULT 5,
+    payload jsonb,
+    result jsonb,
+    last_error text,
+    progress_done integer,
+    progress_total integer,
+    locked_by character varying(255),
+    locked_until timestamp(6) with time zone,
+    run_after timestamp(6) with time zone NOT NULL,
+    created_by character varying(255),
+    created_at timestamp(6) with time zone NOT NULL,
+    updated_at timestamp(6) with time zone NOT NULL,
+    started_at timestamp(6) with time zone,
+    finished_at timestamp(6) with time zone,
+    CONSTRAINT job_pkey PRIMARY KEY (job_id),
+    CONSTRAINT job_status_check CHECK (status IN ('QUEUED', 'RUNNING', 'DONE', 'DEAD', 'CANCELLED'))
+);
+CREATE INDEX IF NOT EXISTS idx_job_due ON __TENANT_SCHEMA__.job USING btree (status, run_after);
+CREATE INDEX IF NOT EXISTS idx_job_type_created ON __TENANT_SCHEMA__.job USING btree (job_type, created_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_job_idempotency ON __TENANT_SCHEMA__.job USING btree (job_type, idempotency_key) WHERE (idempotency_key IS NOT NULL);
+
+-- ===== Rows every tenant needs (idempotent) =====
+-- The first branch. The owner renames it in Settings; existing numbers, users and leads are placed here by the migration.
+INSERT INTO __TENANT_SCHEMA__.branch (id, tenant_id, code, name)
+VALUES ('22222222-0000-4000-8000-000000000001', '__TENANT_ID__', 'MAIN', 'Main branch')
+ON CONFLICT (id) DO NOTHING;
+
+INSERT INTO __TENANT_SCHEMA__.pipelines (id, tenant_id, code, name)
+VALUES ('11111111-0000-4000-8000-000000000001', '__TENANT_ID__', 'LEADS', 'Leads')
+ON CONFLICT (code) DO NOTHING;
+
+INSERT INTO __TENANT_SCHEMA__.pipeline_stages (id, tenant_id, pipeline_id, code, name, position)
+SELECT v.id::uuid, '__TENANT_ID__', p.id, v.code, v.name, v.pos
+FROM __TENANT_SCHEMA__.pipelines p
+JOIN (VALUES
+    ('11111111-0000-4000-8000-000000000101', 'NEW',        'New',        1),
+    ('11111111-0000-4000-8000-000000000102', 'CONTACTED',  'Contacted',  2),
+    ('11111111-0000-4000-8000-000000000103', 'QUALIFIED',  'Qualified',  3),
+    ('11111111-0000-4000-8000-000000000104', 'FOLLOW_UP',  'Follow up',  4)
+) AS v(id, code, name, pos) ON true
+WHERE p.code = 'LEADS'
+ON CONFLICT (pipeline_id, code) DO NOTHING;
+
+INSERT INTO __TENANT_SCHEMA__.lost_reason (code, tenant_id, label, active) VALUES
+    ('PRICE',           '__TENANT_ID__', 'Price too high',    true),
+    ('NO_RESPONSE',     '__TENANT_ID__', 'No response',       true),
+    ('BOUGHT_ELSEWHERE','__TENANT_ID__', 'Bought elsewhere',  true),
+    ('NOT_ELIGIBLE',    '__TENANT_ID__', 'Not eligible',      true),
+    ('OTHER',           '__TENANT_ID__', 'Other',             true)
+ON CONFLICT (code) DO NOTHING;
+
+-- ===== channel settings: the tenant's WhatsApp business numbers (not tied to a branch) and the change log =====
+CREATE TABLE whatsapp_config (
+    id                  uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    phone_number_id     text        NOT NULL UNIQUE CHECK (phone_number_id ~ '^[0-9]+$'),
+    label               text,                                          -- a name for people, e.g. 'Front desk'
+    is_default          boolean     NOT NULL DEFAULT false,            -- the tenant's default number (one at most)
+    waba_id             text        NOT NULL CHECK (waba_id ~ '^[0-9]+$'),
+    access_token_enc    text        NOT NULL,
+    display_phone       text,
+    verified_name       text,
+    registered_at       timestamptz,
+    subscribed_apps_at  timestamptz,
+    last_check_at       timestamptz,
+    last_check_ok       boolean,
+    last_error          jsonb,
+    updated_by          uuid        NOT NULL,
+    updated_at          timestamptz NOT NULL DEFAULT now()
+);
+
+-- Who changed which setting. Field names and outcomes only, never values.
+CREATE UNIQUE INDEX ux_whatsapp_config_default ON whatsapp_config((true)) WHERE is_default;
+
+CREATE TABLE settings_audit (
+    id          bigserial   PRIMARY KEY,
+    area        text        NOT NULL,
+    action      text        NOT NULL,
+    fields      text[]      NOT NULL DEFAULT '{}',
+    outcome     text        NOT NULL,
+    changed_by  uuid        NOT NULL,
+    changed_at  timestamptz NOT NULL DEFAULT now()
+);
+
+-- ===== channel settings: the tenant's Exotel ExoPhones (not tied to a branch; the URL secret is in common.channel_secret) =====
+CREATE TABLE exotel_config (
+    id                                  uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    exophone                            text        NOT NULL UNIQUE CHECK (exophone ~ '^\+[0-9]{8,15}$'),
+    label                               text,
+    whatsapp_phone_number_id            text        REFERENCES whatsapp_config(phone_number_id) ON DELETE SET NULL,   -- the number a missed-call template goes from
+    updated_by  uuid        NOT NULL,
+    updated_at  timestamptz NOT NULL DEFAULT now()
+);
+
+-- ===== booking: doctors, their weekly hours and time off =====
+CREATE TABLE IF NOT EXISTS doctor (
+    id            uuid         PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id     varchar(100) NOT NULL,
+    name          text         NOT NULL,          -- "Dr Anjali Mehta"
+    speciality    text         NOT NULL,          -- matches a PRODUCT skill code, so routing and the bot reuse it
+    languages     text[]       NOT NULL DEFAULT '{}',
+    slot_minutes  int          NOT NULL DEFAULT 15 CHECK (slot_minutes BETWEEN 5 AND 120),
+    fee           numeric(12,2),
+    active        boolean      NOT NULL DEFAULT true,
+    user_id       uuid         REFERENCES common.users(id),   -- later: a doctor who signs in
+    created_at    timestamptz  NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS doctor_schedule (       -- weekly hours; several blocks a day allowed (morning, evening)
+    id            uuid         PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id     varchar(100) NOT NULL,
+    doctor_id     uuid         NOT NULL REFERENCES doctor(id) ON DELETE CASCADE,
+    day_of_week   int          NOT NULL CHECK (day_of_week BETWEEN 1 AND 7),   -- 1 = Monday (ISO)
+    start_time    time         NOT NULL,
+    end_time      time         NOT NULL CHECK (end_time > start_time)
+);
+CREATE INDEX IF NOT EXISTS ix_doctor_schedule_doctor ON doctor_schedule(doctor_id, day_of_week);
+
+CREATE TABLE IF NOT EXISTS doctor_time_off (
+    id            uuid         PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id     varchar(100) NOT NULL,
+    doctor_id     uuid         NOT NULL REFERENCES doctor(id) ON DELETE CASCADE,
+    starts_at     timestamptz  NOT NULL,
+    ends_at       timestamptz  NOT NULL CHECK (ends_at > starts_at),
+    reason        text
+);
+CREATE INDEX IF NOT EXISTS ix_doctor_time_off_doctor ON doctor_time_off(doctor_id, starts_at);
+
+-- ===== booking: appointments =====
+CREATE TABLE IF NOT EXISTS appointment (
+    id                  uuid         PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id           varchar(100) NOT NULL,
+    deal_id             uuid         NOT NULL REFERENCES deals(id),
+    contact_id          uuid         NOT NULL REFERENCES contacts(id),
+    doctor_id           uuid         NOT NULL REFERENCES doctor(id),
+    start_at            timestamptz  NOT NULL,
+    end_at              timestamptz  NOT NULL CHECK (end_at > start_at),
+    status              text         NOT NULL
+        CHECK (status IN ('HELD','BOOKED','CONFIRMED','CANCELLED','COMPLETED','NO_SHOW')),
+    source              text         NOT NULL CHECK (source IN ('BOT','REP','MANAGER')),
+    reason              text,                     -- optional, short; see the privacy section of the plan
+    hold_expires_at     timestamptz,              -- HELD only: the bot offered this slot
+    booked_by           uuid         REFERENCES common.users(id),   -- NULL when the bot booked
+    cancel_reason       text,
+    rescheduled_from    uuid         REFERENCES appointment(id),
+    reminder_24h_at     timestamptz,              -- when sent; NULL = not yet (makes the reminder job idempotent)
+    reminder_2h_at      timestamptz,
+    version             int          NOT NULL DEFAULT 1,
+    created_at          timestamptz  NOT NULL DEFAULT now(),
+    updated_at          timestamptz  NOT NULL DEFAULT now(),
+    -- The double-booking guard: no two live appointments of one doctor overlap
+    EXCLUDE USING gist (doctor_id WITH =, tstzrange(start_at, end_at) WITH &&)
+        WHERE (status IN ('HELD','BOOKED','CONFIRMED'))
+);
+CREATE INDEX IF NOT EXISTS ix_appointment_day    ON appointment (doctor_id, start_at);
+CREATE INDEX IF NOT EXISTS ix_appointment_deal   ON appointment (deal_id);
+CREATE INDEX IF NOT EXISTS ix_appointment_remind ON appointment (start_at) WHERE status IN ('BOOKED','CONFIRMED');
+
+CREATE TABLE IF NOT EXISTS appointment_event (     -- every change, for the lead thread and audits
+    id              uuid         PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id       varchar(100) NOT NULL,
+    appointment_id  uuid         NOT NULL REFERENCES appointment(id),
+    type            text         NOT NULL,        -- BOOKED, CONFIRMED, RESCHEDULED, CANCELLED, COMPLETED, NO_SHOW,
+                                                  -- REMINDER_SENT, REMINDER_FAILED, NOTIFY_FAILED
+    by_user         uuid         REFERENCES common.users(id),   -- NULL = customer or system
+    note            text,
+    created_at      timestamptz  NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS ix_appointment_event_appt ON appointment_event(appointment_id, created_at);
+
+-- ===== routing: which doctors' appointments a rep takes (migration 2026-12-07-rep-doctors.sql) =====
+CREATE TABLE IF NOT EXISTS rep_doctor (
+    user_id    uuid         NOT NULL REFERENCES common.users(id),
+    doctor_id  uuid         NOT NULL REFERENCES doctor(id) ON DELETE CASCADE,
+    tenant_id  varchar(100) NOT NULL,
+    PRIMARY KEY (user_id, doctor_id)
+);
+CREATE INDEX IF NOT EXISTS ix_rep_doctor_doctor ON rep_doctor(doctor_id);
+
+-- ===== the lead's doctor, asked by the bot (migration 2026-12-08-lead-doctor.sql) =====
+ALTER TABLE deals ADD COLUMN IF NOT EXISTS doctor_id uuid REFERENCES doctor(id);
+CREATE INDEX IF NOT EXISTS ix_deals_doctor ON deals(doctor_id) WHERE doctor_id IS NOT NULL;
+
+-- ===== WhatsApp message templates (migration 2026-12-09-whatsapp-templates.sql; docs/plans/14-whatsapp-templates.md) =====
+CREATE TABLE IF NOT EXISTS whatsapp_template (
+    id               uuid         PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id        varchar(100) NOT NULL,
+    waba_id          text         NOT NULL,
+    meta_id          text,
+    name             text         NOT NULL CHECK (name ~ '^[a-z0-9_]+$' AND char_length(name) <= 512),
+    language         text         NOT NULL DEFAULT 'en' CHECK (language IN ('en', 'hi')),
+    category         text         NOT NULL DEFAULT 'UTILITY' CHECK (category IN ('UTILITY','MARKETING')),
+    header_text      text         CHECK (char_length(header_text) <= 60),
+    body             text         NOT NULL CHECK (char_length(body) BETWEEN 1 AND 1024),
+    footer_text      text         CHECK (char_length(footer_text) <= 60),
+    variables        jsonb        NOT NULL DEFAULT '[]',
+    status           text         NOT NULL DEFAULT 'DRAFT'
+                     CHECK (status IN ('DRAFT','PENDING','APPROVED','REJECTED','PAUSED','DISABLED')),
+    rejected_reason  text,
+    enabled          boolean      NOT NULL DEFAULT true,
+    synced_at        timestamptz,
+    created_by       uuid         REFERENCES common.users(id),
+    created_at       timestamptz  NOT NULL DEFAULT now(),
+    updated_at       timestamptz  NOT NULL DEFAULT now(),
+    UNIQUE (waba_id, name, language)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_whatsapp_template_meta ON whatsapp_template(meta_id) WHERE meta_id IS NOT NULL;
+-- Quick-reply buttons, up to 3 texts (plan 14, consent template). Existing databases get the column from this line.
+ALTER TABLE whatsapp_template ADD COLUMN IF NOT EXISTS buttons jsonb NOT NULL DEFAULT '[]';
+-- Asks for WhatsApp call permission (Meta's call_permission_request component, plan 11); no quick-reply buttons then
+ALTER TABLE whatsapp_template ADD COLUMN IF NOT EXISTS call_permission boolean NOT NULL DEFAULT false;
+
+-- ===== campaign: broadcasts and opt-out (migration release-2.1/2026-12-11-broadcasts.sql; docs/plans/17-broadcasts.md) =====
+-- STOP / बंद from the customer; NULL = may receive broadcasts. START clears it.
+ALTER TABLE contacts ADD COLUMN IF NOT EXISTS opted_out_at timestamptz;
+
+CREATE TABLE IF NOT EXISTS broadcast (
+    id                 uuid         PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id          varchar(100) NOT NULL,
+    name               text         NOT NULL CHECK (char_length(name) BETWEEN 1 AND 120),
+    template_id        uuid         REFERENCES whatsapp_template(id) ON DELETE SET NULL,  -- NULL only if the template was deleted
+    phone_number_id    text         NOT NULL,              -- the number it goes from (plan 10)
+    audience           jsonb        NOT NULL DEFAULT '{}', -- the step-2 filters, kept for the record
+    status             text         NOT NULL DEFAULT 'draft'
+        CHECK (status IN ('draft','scheduled','sending','paused','sent','failed','cancelled')),
+    scheduled_at       timestamptz,
+    started_at         timestamptz,
+    finished_at        timestamptz,
+    paused_reason      text,
+    total_recipients   int          NOT NULL DEFAULT 0,    -- set when the recipient rows are created
+    created_by         uuid         NOT NULL REFERENCES common.users(id),
+    created_at         timestamptz  NOT NULL DEFAULT now(),
+    updated_at         timestamptz  NOT NULL DEFAULT now()
+);
+-- One broadcast sending per tenant at a time
+CREATE UNIQUE INDEX IF NOT EXISTS ux_broadcast_one_sending ON broadcast(tenant_id) WHERE status = 'sending';
+CREATE INDEX IF NOT EXISTS ix_broadcast_created ON broadcast(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS broadcast_recipient (
+    id               uuid         PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id        varchar(100) NOT NULL,
+    broadcast_id     uuid         NOT NULL REFERENCES broadcast(id) ON DELETE CASCADE,
+    contact_id       uuid         NOT NULL REFERENCES contacts(id),
+    phone            text         NOT NULL,                 -- E.164 at send time
+    params           jsonb        NOT NULL DEFAULT '[]',    -- frozen {{1}}, {{2}} ... values
+    status           text         NOT NULL DEFAULT 'pending'
+        CHECK (status IN ('pending','sent','delivered','read','replied','failed')),
+    message_id       text         UNIQUE,                   -- Meta's wamid
+    error_code       int,
+    error_title      text,
+    sent_at          timestamptz,
+    delivered_at     timestamptz,
+    read_at          timestamptz,
+    replied_at       timestamptz,
+    deal_id          uuid         REFERENCES deals(id),     -- the lead the reply opened or reused
+    created_at       timestamptz  NOT NULL DEFAULT now(),
+    UNIQUE (broadcast_id, contact_id)
+);
+CREATE INDEX IF NOT EXISTS ix_broadcast_recipient_status  ON broadcast_recipient(broadcast_id, status);
+CREATE INDEX IF NOT EXISTS ix_broadcast_recipient_contact ON broadcast_recipient(contact_id, created_at DESC);
