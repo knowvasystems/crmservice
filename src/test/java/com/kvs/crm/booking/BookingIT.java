@@ -463,7 +463,7 @@ class BookingIT {
 
         UUID appt = as(() -> appointments.book(MANAGER_USER, new BookRequest(lead, doctor, at(8, 11, 0), null, true)));
 
-        verify(whatsapp).sendTemplate(any(), any(), eq("rn_appointment_confirmed"), any(), any());
+        verify(whatsapp).sendTemplate(any(), any(), eq("appointment_confirmed"), any(), any());
         verify(whatsapp, never()).sendText(any(), any(), any());
         assertThat(eventTypes(appt)).doesNotContain("NOTIFY_FAILED");
         String type = jdbc.queryForObject("SELECT content_type FROM " + SCHEMA + ".messages "
@@ -493,7 +493,7 @@ class BookingIT {
         UUID appt = as(() -> appointments.book(MANAGER_USER, new BookRequest(lead, doctor, at(8, 11, 0), null, true)));
 
         verify(whatsapp).sendTemplate(any(), any(), eq("clinic_booked"), any(), any());
-        verify(whatsapp, never()).sendTemplate(any(), any(), eq("rn_appointment_confirmed"), any(), any());
+        verify(whatsapp, never()).sendTemplate(any(), any(), eq("appointment_confirmed"), any(), any());
         assertThat(eventTypes(appt)).doesNotContain("NOTIFY_FAILED");
     }
 
@@ -518,12 +518,12 @@ class BookingIT {
      */
     private void approvedBookingTemplates() {
         jdbc.update("DELETE FROM " + SCHEMA + ".whatsapp_template");
-        approvedTemplate("rn_appointment_confirmed", "Hi {{1}}, your appointment with {{2}} is booked for {{3}} ({{4}}).",
+        approvedTemplate("appointment_confirmed", "Hi {{1}}, your appointment with {{2}} is booked for {{3}} ({{4}}).",
                 "[{\"index\":1,\"source\":\"CUSTOMER_FIRST_NAME\",\"example\":\"Asha\"},"
                         + "{\"index\":2,\"source\":\"DOCTOR\",\"example\":\"Dr Mehta\"},"
                         + "{\"index\":3,\"source\":\"APPOINTMENT_DATETIME\",\"example\":\"5 Dec 2026, 10:30 AM\"},"
                         + "{\"index\":4,\"source\":\"APPOINTMENT_REF\",\"example\":\"3F9A1C2B\"}]");
-        approvedTemplate("rn_appointment_rescheduled", "Hi {{1}}, your appointment is moved to {{2}}, with {{3}}.",
+        approvedTemplate("appointment_rescheduled", "Hi {{1}}, your appointment is moved to {{2}}, with {{3}}.",
                 "[{\"index\":1,\"source\":\"CUSTOMER_FIRST_NAME\",\"example\":\"Asha\"},"
                         + "{\"index\":2,\"source\":\"APPOINTMENT_DATETIME\",\"example\":\"5 Dec 2026, 10:30 AM\"},"
                         + "{\"index\":3,\"source\":\"DOCTOR\",\"example\":\"Dr Mehta\"}]");

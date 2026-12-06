@@ -55,7 +55,7 @@ class WhatsAppNumberIT {
     static final String TENANT = RoutingFixtures.TENANT;
     static final String PNID = "100000000000001";
     static final String OTHER_PNID = "100000000000002";
-    static final String WABA = "200000000000001";
+    static final String WABA = "200000000000090";
     static final String TOKEN = "sentinel-access-token-9d4e7b21c0ffee";
     static final String PIN = "481726";
     static final String APP_ID = "1234567890";

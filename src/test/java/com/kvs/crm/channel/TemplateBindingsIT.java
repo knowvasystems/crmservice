@@ -86,8 +86,8 @@ class TemplateBindingsIT {
 
     @Test
     void withNothingBoundEveryMessageUsesItsDefaultName() {
-        assertThat(inTenant(() -> bindings.name(Purpose.BOOKING_CONFIRMATION))).isEqualTo("rn_appointment_confirmed");
-        assertThat(inTenant(() -> bindings.name(Purpose.BOOKING_RESCHEDULED))).isEqualTo("rn_appointment_rescheduled");
+        assertThat(inTenant(() -> bindings.name(Purpose.BOOKING_CONFIRMATION))).isEqualTo("appointment_confirmed");
+        assertThat(inTenant(() -> bindings.name(Purpose.BOOKING_RESCHEDULED))).isEqualTo("appointment_rescheduled");
         assertThat(inTenant(() -> bindings.name(Purpose.BOOKING_REMINDER))).isEqualTo("appointment_reminder");
         assertThat(inTenant(() -> bindings.name(Purpose.BOOKING_CANCELLED))).isEqualTo("appointment_cancelled");
         assertThat(inTenant(() -> bindings.name(Purpose.PASSWORD_RECOVERY))).isEqualTo("verify_password_recovery");
@@ -103,7 +103,7 @@ class TemplateBindingsIT {
         Binding saved = inTenant(() -> bindings.save(admin, "BOOKING_CONFIRMATION", "  clinic_booked  "));
 
         assertThat(saved.name()).isEqualTo("clinic_booked");
-        assertThat(saved.defaultName()).isEqualTo("rn_appointment_confirmed");
+        assertThat(saved.defaultName()).isEqualTo("appointment_confirmed");
         assertThat(saved.custom()).isTrue();
         assertThat(inTenant(() -> bindings.name(Purpose.BOOKING_CONFIRMATION))).isEqualTo("clinic_booked");
         // The other messages are unchanged
@@ -185,7 +185,7 @@ class TemplateBindingsIT {
 
         ResponseEntity<String> read = rest.exchange(BINDINGS, HttpMethod.GET, request(ADMIN_EMAIL, null), String.class);
         assertThat(read.getStatusCode()).isEqualTo(HttpStatus.OK);
-        assertThat(read.getBody()).contains("CALL_CONSENT_HI", "binding_test_consent", "BOOKING_CONFIRMATION", "rn_appointment_confirmed");
+        assertThat(read.getBody()).contains("CALL_CONSENT_HI", "binding_test_consent", "BOOKING_CONFIRMATION", "appointment_confirmed");
 
         ResponseEntity<String> bad = rest.exchange(BINDINGS, HttpMethod.PUT,
                 request(ADMIN_EMAIL, "{\"purpose\":\"CALL_CONSENT_HI\",\"templateName\":\"Not Valid\"}"), String.class);

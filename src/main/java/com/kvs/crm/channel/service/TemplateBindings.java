@@ -46,8 +46,8 @@ public class TemplateBindings {
     private final Map<Purpose, String> defaults = new EnumMap<>(Purpose.class);
 
     public TemplateBindings(JdbcTemplate jdbc, LeadAccess access,
-                            @Value("${crm.booking.templates.confirmation:rn_appointment_confirmed}") String confirmation,
-                            @Value("${crm.booking.templates.rescheduled:rn_appointment_rescheduled}") String rescheduled,
+                            @Value("${crm.booking.templates.confirmation:appointment_confirmed}") String confirmation,
+                            @Value("${crm.booking.templates.rescheduled:appointment_rescheduled}") String rescheduled,
                             @Value("${crm.booking.templates.reminder:appointment_reminder}") String reminder,
                             @Value("${crm.booking.templates.cancelled:appointment_cancelled}") String cancelled,
                             @Value("${crm.password-recovery.template:verify_password_recovery}") String recovery) {
