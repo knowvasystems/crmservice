@@ -39,7 +39,7 @@ class BotIT {
 
     @MockBean WhatsAppClient whatsapp;
 
-    private UUID contact;
+    protected UUID contact;
     private UUID conversation;
     private UUID deal;
 
@@ -47,6 +47,9 @@ class BotIT {
     void setUp() {
         cleanLeads(jdbc);
         jdbc.update("DELETE FROM " + SCHEMA + ".bot_session");
+        // The bot answers unless a subclass turns flows on (FlowBotIT); no flows are left from other tests
+        jdbc.update("DELETE FROM " + SCHEMA + ".flow_settings");
+        jdbc.update("DELETE FROM " + SCHEMA + ".flow");
         // The bot's questions go out from the tenant's default WhatsApp number (the client is mocked, so no token is needed)
         jdbc.update("DELETE FROM " + SCHEMA + ".whatsapp_config");
         jdbc.update("INSERT INTO " + SCHEMA + ".whatsapp_config (phone_number_id, waba_id, access_token_enc, is_default, updated_by) "
@@ -64,7 +67,8 @@ class BotIT {
         when(whatsapp.sendList(anyString(), anyString(), anyString(), anyString(), anyList())).thenReturn("wamid.LST1");
     }
 
-    private String step() {
+    /** Where the customer is: ASK_LANGUAGE, ASK_PRODUCT, ASK_DOCTOR, ASK_BRANCH or DONE */
+    protected String step() {
         return jdbc.queryForObject("SELECT step FROM " + SCHEMA + ".bot_session WHERE contact_id = ?", String.class, contact);
     }
 
