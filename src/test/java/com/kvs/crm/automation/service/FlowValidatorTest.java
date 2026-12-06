@@ -1,0 +1,174 @@
+package com.kvs.crm.automation.service;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.kvs.crm.automation.service.FlowValidator.Issue;
+import com.kvs.crm.automation.service.FlowValidator.Node;
+import org.junit.jupiter.api.Test;
+
+import java.util.ArrayList;
+import java.util.List;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/** The save-time and activation rules of plan 16's validator, one rule per test */
+class FlowValidatorTest {
+
+    private static final ObjectMapper JSON = new ObjectMapper();
+    private static final String HELLO = "{\"en\":\"Hi\",\"hi\":\"नमस्ते\"}";
+
+    private static Node node(String key, String type, String config) {
+        try {
+            return new Node(key, type, JSON.readTree(config));
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    /** start → ask (2 buttons) → route: a valid new-lead flow */
+    private static List<Node> validLeadFlow() {
+        List<Node> nodes = new ArrayList<>();
+        nodes.add(node("start", "start", "{\"next\":\"ask\"}"));
+        nodes.add(node("ask", "send_buttons", "{\"text\":" + HELLO + ",\"buttons\":["
+                + "{\"reply_id\":\"lang:en\",\"title\":{\"en\":\"English\",\"hi\":\"अंग्रेज़ी\"},\"next\":\"route\"},"
+                + "{\"reply_id\":\"lang:hi\",\"title\":{\"en\":\"Hindi\",\"hi\":\"हिन्दी\"},\"next\":\"route\"}]}"));
+        nodes.add(node("route", "route", "{}"));
+        return nodes;
+    }
+
+    private static List<Issue> validate(String trigger, String entry, List<Node> nodes) {
+        return FlowValidator.validate(trigger, JSON.createObjectNode(), entry, nodes);
+    }
+
+    private static List<String> errorCodes(List<Issue> issues) {
+        return issues.stream().filter(i -> "error".equals(i.severity())).map(Issue::code).toList();
+    }
+
+    private static List<String> warningCodes(List<Issue> issues) {
+        return issues.stream().filter(i -> "warning".equals(i.severity())).map(Issue::code).toList();
+    }
+
+    @Test
+    void aCompleteLeadFlowHasNoErrors() {
+        List<Issue> issues = validate("NEW_LEAD", "start", validLeadFlow());
+        assertThat(errorCodes(issues)).isEmpty();
+    }
+
+    @Test
+    void aFlowWithoutAStartIsAnError() {
+        assertThat(errorCodes(validate("NEW_LEAD", null, validLeadFlow()))).containsExactly("no_entry");
+    }
+
+    @Test
+    void theEntryMustBeAStartStep() {
+        assertThat(errorCodes(validate("NEW_LEAD", "ask", validLeadFlow()))).contains("entry_not_start");
+    }
+
+    @Test
+    void aStepPointingAtNothingIsAnError() {
+        List<Node> nodes = validLeadFlow();
+        nodes.set(0, node("start", "start", "{\"next\":\"nowhere\"}"));
+        assertThat(errorCodes(validate("NEW_LEAD", "start", nodes))).containsExactly("missing_target");
+    }
+
+    @Test
+    void aButtonTitleOverTwentyCharactersIsAnError() {
+        List<Node> nodes = validLeadFlow();
+        nodes.set(1, node("ask", "send_buttons", "{\"text\":" + HELLO + ",\"buttons\":["
+                + "{\"reply_id\":\"a\",\"title\":{\"en\":\"This title is far too long\"},\"next\":\"route\"}]}"));
+        assertThat(errorCodes(validate("NEW_LEAD", "start", nodes))).contains("button_title_long");
+    }
+
+    @Test
+    void aMessageTakesAtMostThreeButtons() {
+        List<Node> nodes = validLeadFlow();
+        nodes.set(1, node("ask", "send_buttons", "{\"text\":" + HELLO + ",\"buttons\":["
+                + "{\"reply_id\":\"a\",\"title\":{\"en\":\"A\"},\"next\":\"route\"},"
+                + "{\"reply_id\":\"b\",\"title\":{\"en\":\"B\"},\"next\":\"route\"},"
+                + "{\"reply_id\":\"c\",\"title\":{\"en\":\"C\"},\"next\":\"route\"},"
+                + "{\"reply_id\":\"d\",\"title\":{\"en\":\"D\"},\"next\":\"route\"}]}"));
+        assertThat(errorCodes(validate("NEW_LEAD", "start", nodes))).containsExactly("button_count");
+    }
+
+    @Test
+    void replyIdsMustBeUniqueWithinAMessage() {
+        List<Node> nodes = validLeadFlow();
+        nodes.set(1, node("ask", "send_buttons", "{\"text\":" + HELLO + ",\"buttons\":["
+                + "{\"reply_id\":\"same\",\"title\":{\"en\":\"A\"},\"next\":\"route\"},"
+                + "{\"reply_id\":\"same\",\"title\":{\"en\":\"B\"},\"next\":\"route\"}]}"));
+        assertThat(errorCodes(validate("NEW_LEAD", "start", nodes))).contains("bad_reply_id");
+    }
+
+    @Test
+    void aLoopWithoutAQuestionIsAnError() {
+        List<Node> nodes = List.of(
+                node("start", "start", "{\"next\":\"a\"}"),
+                node("a", "set_field", "{\"field\":\"lead.note\",\"next\":\"b\"}"),
+                node("b", "set_field", "{\"field\":\"contact.language\",\"next\":\"a\"}"));
+        assertThat(errorCodes(validate("NEW_LEAD", "start", nodes))).contains("loop_without_wait");
+    }
+
+    @Test
+    void aLoopThatPassesAQuestionIsFine() {
+        List<Node> nodes = List.of(
+                node("start", "start", "{\"next\":\"ask\"}"),
+                node("ask", "send_buttons", "{\"text\":" + HELLO + ",\"buttons\":[{\"reply_id\":\"x\",\"title\":{\"en\":\"X\"},\"next\":\"start2\"}]}"),
+                node("start2", "set_field", "{\"field\":\"contact.language\",\"next\":\"ask\"}"),
+                node("route", "route", "{}"));
+        assertThat(errorCodes(validate("MANUAL", "start", nodes))).doesNotContain("loop_without_wait");
+    }
+
+    @Test
+    void aNewLeadFlowMustEndInRoute() {
+        List<Node> nodes = validLeadFlow();
+        nodes.set(2, node("route", "end", "{}"));
+        assertThat(errorCodes(validate("NEW_LEAD", "start", nodes))).containsExactly("must_route");
+    }
+
+    @Test
+    void aStepNoPathReachesIsAWarning() {
+        List<Node> nodes = new ArrayList<>(validLeadFlow());
+        nodes.add(node("orphan", "route", "{}"));
+        List<Issue> issues = validate("NEW_LEAD", "start", nodes);
+        assertThat(errorCodes(issues)).isEmpty();
+        assertThat(warningCodes(issues)).contains("unreachable");
+    }
+
+    @Test
+    void moreStepsThanTheEngineRunsInOneGoAreAnError() {
+        List<Node> nodes = new ArrayList<>();
+        nodes.add(node("start", "start", "{\"next\":\"m0\"}"));
+        for (int i = 0; i < 26; i++) {
+            nodes.add(node("m" + i, "set_field", "{\"field\":\"lead.note\",\"next\":\"" + (i == 25 ? "route" : "m" + (i + 1)) + "\"}"));
+        }
+        nodes.add(node("route", "route", "{}"));
+        assertThat(errorCodes(validate("NEW_LEAD", "start", nodes))).contains("chain_too_long");
+    }
+
+    @Test
+    void aKeywordFlowNeedsAKeyword() {
+        assertThat(errorCodes(FlowValidator.validate("KEYWORD", JSON.createObjectNode(), "start", validLeadFlow())))
+                .contains("no_keywords");
+        assertThat(errorCodes(FlowValidator.validate("KEYWORD", node("x", "x", "{\"keywords\":[\"price\"]}").config(), "start", validLeadFlow())))
+                .doesNotContain("no_keywords");
+    }
+
+    @Test
+    void aConditionNeedsAKnownSubjectAndAValueToCompareWith() {
+        List<Node> nodes = List.of(
+                node("start", "start", "{\"next\":\"check\"}"),
+                node("check", "condition", "{\"subject\":\"weather\",\"operator\":\"equals\",\"true_next\":\"route\",\"false_next\":\"route\"}"),
+                node("route", "route", "{}"));
+        assertThat(errorCodes(validate("MANUAL", "start", nodes))).containsExactlyInAnyOrder("bad_subject", "value_missing");
+    }
+
+    @Test
+    void aTextWithoutEnglishIsAnErrorAndWithoutHindiAWarning() {
+        List<Node> nodes = validLeadFlow();
+        nodes.set(1, node("ask", "send_message", "{\"text\":{\"en\":\"\"},\"next\":\"route\"}"));
+        List<Issue> issues = validate("NEW_LEAD", "start", nodes);
+        assertThat(errorCodes(issues)).contains("text_missing");
+
+        nodes.set(1, node("ask", "send_message", "{\"text\":\"Hello\",\"next\":\"route\"}"));
+        assertThat(warningCodes(validate("NEW_LEAD", "start", nodes))).contains("hi_missing");
+    }
+}
