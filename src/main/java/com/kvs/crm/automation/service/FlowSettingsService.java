@@ -97,7 +97,7 @@ public class FlowSettingsService {
         UUID flow = jdbc.queryForObject("INSERT INTO flow (tenant_id, name, description, status, trigger_type, entry_node_key, fallback_policy, "
                         + "created_by, updated_by, created_at, updated_at) VALUES (?, ?, ?, 'ACTIVE', 'NEW_LEAD', 'start', "
                         + "'{\"onUnknownReply\":\"ROUTE\",\"maxReprompts\":0,\"timeoutMinutes\":2,\"onExhaust\":\"ROUTE\"}'::jsonb, ?, ?, ?, ?) RETURNING id",
-                UUID.class, tenant(), LEAD_INTAKE, "Language, product, doctor and branch, then the lead goes to a rep (the former bot)",
+                UUID.class, tenant(), LEAD_INTAKE, "Language, product, branch and doctor, then the lead goes to a rep (the former bot)",
                 by, by, at, at);
         int y = 0;
         for (Map.Entry<String, ObjectNode> node : leadIntakeNodes(botSettings.current()).entrySet()) {
@@ -127,25 +127,26 @@ public class FlowSettingsService {
                 .set("title", withHindi(texts.labelOther(), Texts.DEFAULTS.labelOther(), LABEL_OTHER_HI)));
         nodes.put("ask_language", language);
 
+        // Then the branch, before the doctor: a doctor works at one branch, so the doctor list is that branch's doctors
         ObjectNode product = node("send_list").put("source", "products").put("save_to", "lead.product")
-                .put("next", "ask_doctor").put("empty_next", "ask_branch");
+                .put("next", "ask_branch").put("empty_next", "ask_branch");
         product.set("text", withHindi(texts.productQuestion(), Texts.DEFAULTS.productQuestion(), PRODUCT_QUESTION_HI));
         product.set("button_label", both("Choose", "चुनें"));
         nodes.put("ask_product", product);
 
-        // With one doctor of the product, the lead gets that doctor without a question (as the bot did)
-        ObjectNode doctor = node("send_list").put("source", "doctors").put("save_to", "lead.doctor").put("when_one", "pick")
-                .put("next", "ask_branch").put("empty_next", "ask_branch");
-        doctor.set("text", both(BotService.DOCTOR_QUESTION, DOCTOR_QUESTION_HI));
-        doctor.set("button_label", both("Choose", "चुनें"));
-        nodes.put("ask_doctor", doctor);
-
-        // Asked only with 2 or more active branches
+        // Asked only with 2 or more active branches; the lead's branch is the one it is moved to, or its own
         ObjectNode branch = node("send_list").put("source", "branches").put("save_to", "lead.branch").put("when_one", "skip")
-                .put("next", "route").put("empty_next", "route");
+                .put("next", "ask_doctor").put("empty_next", "ask_doctor");
         branch.set("text", withHindi(texts.branchQuestion(), Texts.DEFAULT_BRANCH_QUESTION, BRANCH_QUESTION_HI));
         branch.set("button_label", both("Choose", "चुनें"));
         nodes.put("ask_branch", branch);
+
+        // The doctors of the product at the lead's branch. With one of them, the lead gets that doctor without a question (as the bot did)
+        ObjectNode doctor = node("send_list").put("source", "doctors").put("save_to", "lead.doctor").put("when_one", "pick")
+                .put("next", "route").put("empty_next", "route");
+        doctor.set("text", both(BotService.DOCTOR_QUESTION, DOCTOR_QUESTION_HI));
+        doctor.set("button_label", both("Choose", "चुनें"));
+        nodes.put("ask_doctor", doctor);
 
         nodes.put("route", node("route"));
         return nodes;

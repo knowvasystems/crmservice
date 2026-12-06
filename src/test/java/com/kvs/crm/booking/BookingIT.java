@@ -63,6 +63,8 @@ class BookingIT {
     static final UserRef MANAGER_USER = new UserRef(MANAGER, "MANAGER");
     static final UserRef REP_USER = new UserRef(RAVI, "REP");
     static final String DOCTOR_PREFIX = "TEST-";
+    /** A second branch for these tests only: setUp adds it and tearDown removes it */
+    static final UUID OTHER_BRANCH = UUID.fromString("33333333-0000-4000-8000-000000000003");
 
     @Autowired AppointmentService appointments;
     @Autowired DoctorService doctors;
@@ -84,13 +86,21 @@ class BookingIT {
         jdbc.update("DELETE FROM " + SCHEMA + ".whatsapp_config");
         tenantNumber(jdbc, "1000000000000001", true);
         approvedBookingTemplates();
-        doctor = UUID.randomUUID();
-        jdbc.update("INSERT INTO " + SCHEMA + ".doctor (id, tenant_id, name, speciality, languages, slot_minutes, fee, active) "
-                + "VALUES (?, ?, ?, 'General physician', '{en}', 15, 500.00, true)", doctor, TENANT, DOCTOR_PREFIX + doctor);
+        jdbc.update("INSERT INTO " + SCHEMA + ".branch (id, tenant_id, code, name) VALUES (?, ?, 'TEST-OTHER', 'TEST other branch')",
+                OTHER_BRANCH, TENANT);
+        doctor = doctorAt(MAIN_BRANCH);
+    }
+
+    /** An active doctor at a branch, Monday to Saturday 10:00 to 19:00 */
+    private UUID doctorAt(UUID branch) {
+        UUID id = UUID.randomUUID();
+        jdbc.update("INSERT INTO " + SCHEMA + ".doctor (id, tenant_id, name, speciality, languages, slot_minutes, fee, active, branch_id) "
+                + "VALUES (?, ?, ?, 'General physician', '{en}', 15, 500.00, true, ?)", id, TENANT, DOCTOR_PREFIX + id, branch);
         for (int dow = 1; dow <= 6; dow++) {
             jdbc.update("INSERT INTO " + SCHEMA + ".doctor_schedule (tenant_id, doctor_id, day_of_week, start_time, end_time) "
-                    + "VALUES (?, ?, ?, time '10:00', time '19:00')", TENANT, doctor, dow);
+                    + "VALUES (?, ?, ?, time '10:00', time '19:00')", TENANT, id, dow);
         }
+        return id;
     }
 
     @AfterEach
@@ -107,6 +117,7 @@ class BookingIT {
         jdbc.update("DELETE FROM " + SCHEMA + ".doctor_schedule WHERE doctor_id IN (SELECT id FROM " + SCHEMA
                 + ".doctor WHERE name LIKE '" + DOCTOR_PREFIX + "%')");
         jdbc.update("DELETE FROM " + SCHEMA + ".doctor WHERE name LIKE '" + DOCTOR_PREFIX + "%'");
+        jdbc.update("DELETE FROM " + SCHEMA + ".branch WHERE id = ?", OTHER_BRANCH);
     }
 
     // ---- helpers ----
@@ -296,21 +307,45 @@ class BookingIT {
     @Test
     void onlyAManagerCreatesDoctors() {
         assertThat(codeOf(() -> doctors.create(REP_USER, new Input("TEST-New", "Dermatologist", List.of("en"),
-                15, BigDecimal.TEN, true))))
+                15, BigDecimal.TEN, true, MAIN_BRANCH))))
                 .isEqualTo("managers_only");
     }
 
     @Test
     void theDoctorListGivesLanguagesAsAPlainListAndHidesPausedDoctorsFromReps() {
         jdbc.update("UPDATE " + SCHEMA + ".doctor SET languages = '{en,hi}' WHERE id = ?", doctor);
-        Map<String, Object> mine = as(() -> doctors.list(REP_USER, null, null, false)).stream()
+        Map<String, Object> mine = as(() -> doctors.list(REP_USER, null, null, null, false)).stream()
                 .filter(d -> doctor.equals(d.get("id"))).findFirst().orElseThrow();
         assertThat(mine.get("languages")).isEqualTo(List.of("en", "hi"));
+        assertThat(mine.get("branchId")).isEqualTo(MAIN_BRANCH);
 
         jdbc.update("UPDATE " + SCHEMA + ".doctor SET active = false WHERE id = ?", doctor);
-        assertThat(as(() -> doctors.list(REP_USER, null, null, false))).noneMatch(d -> doctor.equals(d.get("id")));
-        assertThat(as(() -> doctors.list(MANAGER_USER, null, null, true))).anyMatch(d -> doctor.equals(d.get("id")));
-        assertThat(codeOf(() -> doctors.list(REP_USER, null, null, true))).isEqualTo("managers_only");
+        assertThat(as(() -> doctors.list(REP_USER, null, null, null, false))).noneMatch(d -> doctor.equals(d.get("id")));
+        assertThat(as(() -> doctors.list(MANAGER_USER, null, null, null, true))).anyMatch(d -> doctor.equals(d.get("id")));
+        assertThat(codeOf(() -> doctors.list(REP_USER, null, null, null, true))).isEqualTo("managers_only");
+    }
+
+    @Test
+    void aDoctorIsListedOnlyAtTheBranchTheyWorkAt() {
+        assertThat(as(() -> doctors.list(REP_USER, MAIN_BRANCH, null, null, false))).anyMatch(d -> doctor.equals(d.get("id")));
+        assertThat(as(() -> doctors.list(REP_USER, OTHER_BRANCH, null, null, false))).noneMatch(d -> doctor.equals(d.get("id")));
+    }
+
+    @Test
+    void aLeadIsBookedOnlyWithADoctorOfItsOwnBranch() {
+        UUID elsewhere = doctorAt(OTHER_BRANCH);
+        UUID lead = newLead(jdbc, null, null);
+        assertThat(codeOf(() -> appointments.book(MANAGER_USER, new BookRequest(lead, elsewhere, at(7, 14, 0), null, false))))
+                .isEqualTo("doctor_other_branch");
+        assertThat(codeOf(() -> book(MANAGER_USER, lead, at(7, 14, 0)))).isNull();
+    }
+
+    @Test
+    void aDoctorNeedsAnActiveBranch() {
+        assertThat(codeOf(() -> doctors.create(MANAGER_USER, new Input("TEST-NoBranch", "Dermatologist", List.of("en"),
+                15, BigDecimal.TEN, true, null)))).isEqualTo("branch_required");
+        assertThat(codeOf(() -> doctors.create(MANAGER_USER, new Input("TEST-Unknown", "Dermatologist", List.of("en"),
+                15, BigDecimal.TEN, true, UUID.fromString("44444444-0000-4000-8000-000000000004"))))).isEqualTo("bad_branch");
     }
 
     // ---- lead lifecycle ----

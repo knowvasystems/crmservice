@@ -4,6 +4,7 @@ import com.kvs.core.tenancy.TenantContext;
 import com.kvs.crm.TestClockConfig;
 import com.kvs.crm.automation.service.FlowEngine;
 import com.kvs.crm.channel.service.WhatsAppClient;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -33,6 +34,11 @@ import static org.mockito.Mockito.when;
 class FlowEngineIT {
 
     static final Instant NOW = TestClockConfig.MONDAY_11_IST;
+    /** A second branch of the tenant, for the doctor tests; it and its doctors are removed after each test */
+    static final UUID OTHER_BRANCH = UUID.fromString("33333333-0000-4000-8000-000000000003");
+    /** A speciality only these tests use: its product code (the slug) is PRODUCT, and no seeded doctor has it */
+    static final String SPECIALITY = "Flow test care";
+    static final String PRODUCT = "flow-test-care";
 
     @Autowired FlowEngine flows;
     @Autowired JdbcTemplate jdbc;
@@ -57,6 +63,17 @@ class FlowEngineIT {
         // Each send gets its own message id, as from Meta (messages.message_id is unique)
         when(whatsapp.sendButtons(anyString(), anyString(), anyString(), anyList())).thenReturn("wamid.B1", "wamid.B2", "wamid.B3");
         when(whatsapp.sendText(anyString(), anyString(), anyString())).thenReturn("wamid.T1");
+        when(whatsapp.sendList(anyString(), anyString(), anyString(), anyString(), anyList())).thenReturn("wamid.L1");
+        jdbc.update("DELETE FROM " + SCHEMA + ".doctor WHERE speciality = ?", SPECIALITY);
+        jdbc.update("INSERT INTO " + SCHEMA + ".branch (id, tenant_id, code, name) VALUES (?, ?, 'TEST-FLOW-OTHER', 'TEST flow other branch') "
+                + "ON CONFLICT (id) DO NOTHING", OTHER_BRANCH, TENANT);
+    }
+
+    @AfterEach
+    void tearDown() {
+        cleanLeads(jdbc);
+        jdbc.update("DELETE FROM " + SCHEMA + ".doctor WHERE speciality = ?", SPECIALITY);
+        jdbc.update("DELETE FROM " + SCHEMA + ".branch WHERE id = ?", OTHER_BRANCH);
     }
 
     /**
@@ -147,5 +164,58 @@ class FlowEngineIT {
     @Test
     void withoutAnActiveFlowNothingStarts() {
         assertThat(TenantContext.callAs(TENANT, () -> flows.startNewLead(contact, deal, conversation, NOW))).isFalse();
+    }
+
+    // ---- doctors: a doctor works at one branch, so a lead only sees and gets the doctors of its own branch ----
+
+    /** start → the doctors of the lead's product (save_to lead.doctor), then route */
+    private void doctorFlow(String whenOne) {
+        UUID flow = jdbc.queryForObject("INSERT INTO " + SCHEMA + ".flow (tenant_id, name, status, trigger_type, entry_node_key, fallback_policy) "
+                + "VALUES (?, 'Doctor test flow', 'ACTIVE', 'NEW_LEAD', 'start', CAST('{}' AS jsonb)) RETURNING id", UUID.class, TENANT);
+        node(flow, "start", "start", "{\"next\":\"ask_doctor\"}");
+        node(flow, "ask_doctor", "send_list", "{\"source\":\"doctors\",\"save_to\":\"lead.doctor\",\"when_one\":\"" + whenOne
+                + "\",\"text\":{\"en\":\"Which doctor?\"},\"next\":\"route\",\"empty_next\":\"route\"}");
+        node(flow, "route", "route", "{}");
+    }
+
+    private UUID doctorAt(UUID branch, String name) {
+        return jdbc.queryForObject("INSERT INTO " + SCHEMA + ".doctor (tenant_id, name, speciality, languages, slot_minutes, fee, active, branch_id) "
+                + "VALUES (?, ?, ?, '{en}', 15, 500.00, true, ?) RETURNING id", UUID.class, TENANT, name, SPECIALITY, branch);
+    }
+
+    private UUID doctorOf() {
+        return jdbc.queryForObject("SELECT doctor_id FROM " + SCHEMA + ".deals WHERE id = ?", UUID.class, deal);
+    }
+
+    @Test
+    void aDoctorAtAnotherBranchIsNotOfferedToTheLead() {
+        UUID here = doctorAt(MAIN_BRANCH, "Dr Flow Here");
+        doctorAt(OTHER_BRANCH, "Dr Flow Elsewhere");
+        jdbc.update("UPDATE " + SCHEMA + ".deals SET product = ? WHERE id = ?", PRODUCT, deal);
+        doctorFlow("pick");
+
+        TenantContext.runAs(TENANT, () -> flows.startNewLead(contact, deal, conversation, NOW));
+
+        // Only the doctor at the lead's branch is in the list, so "pick" takes that one without a question
+        assertThat(doctorOf()).isEqualTo(here);
+        assertThat(status()).isEqualTo("ROUTED");
+        // Nobody holds the product's skill, so routing relaxes the skill rule: the lead still gets an owner
+        assertThat(owner()).isNotNull();
+    }
+
+    @Test
+    void aCraftedReplyNamingADoctorAtAnotherBranchIsNotSaved() {
+        doctorAt(MAIN_BRANCH, "Dr Flow Here");
+        UUID elsewhere = doctorAt(OTHER_BRANCH, "Dr Flow Elsewhere");
+        jdbc.update("UPDATE " + SCHEMA + ".deals SET product = ? WHERE id = ?", PRODUCT, deal);
+        doctorFlow("ask");
+        TenantContext.runAs(TENANT, () -> flows.startNewLead(contact, deal, conversation, NOW));
+        assertThat(status()).isEqualTo("ACTIVE");
+
+        TenantContext.runAs(TENANT, () -> flows.onCustomerReply(contact, "doc:" + elsewhere, NOW));
+
+        // The reply's doctor is checked where it is saved: not at this branch, so the lead keeps no doctor and goes on
+        assertThat(doctorOf()).isNull();
+        assertThat(status()).isEqualTo("ROUTED");
     }
 }

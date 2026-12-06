@@ -85,6 +85,7 @@ public class AppointmentService {
         requireNoUpcoming(r.dealId(), now);
         requireReason(r.reason());
         DoctorTerms doctor = slots.requireBookable(r.doctorId(), r.startAt());
+        requireDoctorAtLeadBranch(r.dealId(), r.doctorId());
         String tenant = tenant();
         releaseExpiredHolds(r.doctorId(), now);
         UUID id = insert(tenant, r.dealId(), contactId, doctor, r.startAt(), caller, null, r.reason(), now);
@@ -261,6 +262,15 @@ public class AppointmentService {
         jdbc.update("DELETE FROM appointment_event WHERE appointment_id IN (SELECT id FROM appointment "
                 + "WHERE doctor_id = ? AND status = 'HELD' AND hold_expires_at < ?)", doctorId, at);
         jdbc.update("DELETE FROM appointment WHERE doctor_id = ? AND status = 'HELD' AND hold_expires_at < ?", doctorId, at);
+    }
+
+    /** A doctor works at one branch: a lead is booked only with a doctor of its own branch */
+    private void requireDoctorAtLeadBranch(UUID dealId, UUID doctorId) {
+        Integer count = jdbc.queryForObject("SELECT count(*) FROM doctor d JOIN deals x ON x.id = ? "
+                + "WHERE d.id = ? AND d.branch_id = x.branch_id", Integer.class, dealId, doctorId);
+        if (count == null || count == 0) {
+            throw ApiException.badRequest("doctor_other_branch", "That doctor works at another branch. Pick a doctor of this lead's branch.");
+        }
     }
 
     private void requireNoUpcoming(UUID dealId, Instant now) {

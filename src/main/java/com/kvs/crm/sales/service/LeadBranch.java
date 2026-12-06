@@ -49,7 +49,8 @@ public class LeadBranch {
      * Moves a lead, and its conversation, to another branch (the customer's answer to "Which branch?"). A contact has one
      * conversation per branch: when they already have one in the new branch, the lead's messages move into it and the old
      * one goes. Does nothing when the branch is not active, the lead is already there, or the customer already has another
-     * open lead in that branch. Returns true when the lead moved.
+     * open lead in that branch. The lead keeps its doctor only when the doctor works at the new branch. Returns true when the
+     * lead moved.
      */
     @Transactional
     public boolean move(UUID dealId, UUID branchId, Instant now) {
@@ -92,7 +93,8 @@ public class LeadBranch {
                 jdbc.update("DELETE FROM conversations WHERE id = ?", conversationId);
             }
         }
-        jdbc.update("UPDATE deals SET branch_id = ?, version = version + 1, updated_at = ? WHERE id = ?", branchId, at, dealId);
+        jdbc.update("UPDATE deals SET branch_id = ?, doctor_id = (SELECT d.id FROM doctor d WHERE d.id = deals.doctor_id AND d.branch_id = ?), "
+                + "version = version + 1, updated_at = ? WHERE id = ?", branchId, branchId, at, dealId);
         return true;
     }
 

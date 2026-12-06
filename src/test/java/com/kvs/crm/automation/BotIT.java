@@ -132,8 +132,8 @@ class BotIT {
     // ---- "Which doctor?" (after the product; the doctor's speciality is the product code) ----
 
     private UUID doctor(String name, String speciality) {
-        return jdbc.queryForObject("INSERT INTO " + SCHEMA + ".doctor (tenant_id, name, speciality) VALUES (?, ?, ?) RETURNING id",
-                UUID.class, TENANT, name, speciality);
+        return jdbc.queryForObject("INSERT INTO " + SCHEMA + ".doctor (tenant_id, name, speciality, branch_id) VALUES (?, ?, ?, ?) RETURNING id",
+                UUID.class, TENANT, name, speciality, MAIN_BRANCH);
     }
 
     /** Removes the doctors of one test speciality, and the links to them, after the test */

@@ -27,9 +27,12 @@ public class DoctorService {
     public record Block(int dayOfWeek, String start, String end) {
     }
 
-    /** Fields to create or change. Null means leave as it is on update. */
+    /**
+     * Fields to create or change. Null means leave as it is on update. A doctor works at one branch: create needs it,
+     * and an update moves the doctor when it is given.
+     */
     public record Input(String name, String speciality, List<String> languages, Integer slotMinutes, BigDecimal fee,
-                        Boolean active) {
+                        Boolean active, UUID branchId) {
     }
 
     private record Parsed(int day, LocalTime start, LocalTime end) {
@@ -43,24 +46,29 @@ public class DoctorService {
         this.access = access;
     }
 
-    /** Active doctors, optionally for a speciality and a language */
-    public List<Map<String, Object>> list(UserRef caller, String speciality, String language, boolean includeInactive) {
+    /** Active doctors, optionally for a branch, a speciality and a language */
+    public List<Map<String, Object>> list(UserRef caller, UUID branchId, String speciality, String language, boolean includeInactive) {
         if (includeInactive) {
             access.requireManager(caller);
         }
-        StringBuilder sql = new StringBuilder("SELECT id, name, speciality, languages, slot_minutes AS \"slotMinutes\", fee, active "
-                + "FROM doctor WHERE (active OR CAST(? AS boolean))");
+        StringBuilder sql = new StringBuilder("SELECT d.id, d.name, d.speciality, d.languages, d.slot_minutes AS \"slotMinutes\", "
+                + "d.fee, d.active, d.branch_id AS \"branchId\", b.name AS \"branchName\" "
+                + "FROM doctor d JOIN branch b ON b.id = d.branch_id WHERE (d.active OR CAST(? AS boolean))");
         List<Object> args = new ArrayList<>();
         args.add(includeInactive);
+        if (branchId != null) {
+            sql.append(" AND d.branch_id = ?");
+            args.add(branchId);
+        }
         if (speciality != null && !speciality.isBlank()) {
-            sql.append(" AND lower(speciality) = lower(?)");
+            sql.append(" AND lower(d.speciality) = lower(?)");
             args.add(speciality.trim());
         }
         if (language != null && !language.isBlank()) {
-            sql.append(" AND ? = ANY(languages)");
+            sql.append(" AND ? = ANY(d.languages)");
             args.add(language.trim());
         }
-        sql.append(" ORDER BY name");
+        sql.append(" ORDER BY d.name");
         List<Map<String, Object>> rows = jdbc.queryForList(sql.toString(), args.toArray());
         // text[] comes back as a JDBC Array, which JSON can't write: turn it into a plain list
         for (Map<String, Object> row : rows) {
@@ -80,23 +88,27 @@ public class DoctorService {
     public UUID create(UserRef caller, Input in) {
         access.requireManager(caller);
         validate(in, true);
+        requireActiveBranch(in.branchId());
         String tenant = TenantContext.current().orElseThrow(() -> new IllegalStateException("No tenant in context"));
-        return jdbc.queryForObject("INSERT INTO doctor (tenant_id, name, speciality, languages, slot_minutes, fee, active) "
-                        + "VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id",
+        return jdbc.queryForObject("INSERT INTO doctor (tenant_id, name, speciality, languages, slot_minutes, fee, active, branch_id) "
+                        + "VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
                 UUID.class, tenant, in.name().trim(), in.speciality().trim(), languagesArray(in.languages()),
-                in.slotMinutes() == null ? 15 : in.slotMinutes(), in.fee(), in.active() == null || in.active());
+                in.slotMinutes() == null ? 15 : in.slotMinutes(), in.fee(), in.active() == null || in.active(), in.branchId());
     }
 
     @Transactional
     public void update(UserRef caller, UUID doctorId, Input in) {
         access.requireManager(caller);
         validate(in, false);
+        if (in.branchId() != null) {
+            requireActiveBranch(in.branchId());
+        }
         int updated = jdbc.update("UPDATE doctor SET name = COALESCE(?, name), speciality = COALESCE(?, speciality), "
                         + "languages = COALESCE(?, languages), slot_minutes = COALESCE(?, slot_minutes), "
-                        + "fee = COALESCE(?, fee), active = COALESCE(?, active) WHERE id = ?",
+                        + "fee = COALESCE(?, fee), active = COALESCE(?, active), branch_id = COALESCE(?, branch_id) WHERE id = ?",
                 in.name() == null ? null : in.name().trim(), in.speciality() == null ? null : in.speciality().trim(),
                 in.languages() == null ? null : languagesArray(in.languages()), in.slotMinutes(), in.fee(), in.active(),
-                doctorId);
+                in.branchId(), doctorId);
         if (updated == 0) {
             throw ApiException.notFound();
         }
@@ -162,6 +174,17 @@ public class DoctorService {
         int removed = jdbc.update("DELETE FROM doctor_time_off WHERE id = ? AND doctor_id = ?", timeOffId, doctorId);
         if (removed == 0) {
             throw ApiException.notFound();
+        }
+    }
+
+    /** A doctor works at one branch, and it must be an active branch of the tenant */
+    private void requireActiveBranch(UUID branchId) {
+        if (branchId == null) {
+            throw ApiException.badRequest("branch_required", "A doctor works at one branch");
+        }
+        Integer count = jdbc.queryForObject("SELECT count(*) FROM branch WHERE id = ? AND active", Integer.class, branchId);
+        if (count == null || count == 0) {
+            throw ApiException.badRequest("bad_branch", "Choose an active branch for the doctor");
         }
     }
 

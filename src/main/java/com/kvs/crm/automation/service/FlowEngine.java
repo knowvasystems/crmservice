@@ -40,6 +40,12 @@ public class FlowEngine {
     /** Most steps run for one customer message; the validator refuses longer chains (plan 16) */
     static final int MAX_STEPS = 25;
     static final int MAX_LIST_ROWS = 10;
+    /**
+     * A doctor is of the lead's product when the doctor's speciality, written as a code (lower case, other characters
+     * joined by hyphens, as Settings makes a product code: "General physician" is "general-physician"), is the product's
+     * code. Joined to the lead's deal as x; the doctor's branch is checked beside it.
+     */
+    static final String DOCTOR_OF_PRODUCT = "trim(both '-' from regexp_replace(lower(d.speciality), '[^a-z0-9]+', '-', 'g')) = x.product";
     static final int BUTTON_TITLE_MAX = 20;
     static final int ROW_TITLE_MAX = 24;
 
@@ -310,7 +316,7 @@ public class FlowEngine {
             case "products" -> jdbc.query("SELECT code, label FROM skill WHERE type = 'PRODUCT' ORDER BY code LIMIT ?",
                     (rs, i) -> new Option("prod:" + rs.getString("code"), rs.getString("label"), rs.getString("code"), next), MAX_LIST_ROWS);
             case "doctors" -> jdbc.query("SELECT d.id, d.name FROM doctor d JOIN deals x ON x.id = ? "
-                            + "WHERE d.active AND d.speciality = x.product ORDER BY d.name LIMIT ?",
+                            + "WHERE d.active AND " + DOCTOR_OF_PRODUCT + " AND d.branch_id = x.branch_id ORDER BY d.name LIMIT ?",
                     (rs, i) -> new Option("doc:" + rs.getString("id"), rs.getString("name"), rs.getString("id"), next),
                     run.dealId(), MAX_LIST_ROWS);
             case "branches" -> leadBranch.activeBranches().stream().limit(MAX_LIST_ROWS)
@@ -367,9 +373,10 @@ public class FlowEngine {
             case "contact.language" -> jdbc.update("UPDATE contacts SET language = ?, updated_at = ? WHERE id = ?",
                     "other".equals(value) ? null : value, at, run.contactId());
             case "lead.product" -> jdbc.update("UPDATE deals SET product = ?, updated_at = ? WHERE id = ?", value, at, run.dealId());
-            // Only an active doctor of the lead's product is accepted; anything else leaves the lead without one
+            // Only an active doctor of the lead's product at the lead's branch is accepted; anything else leaves the lead without one
             case "lead.doctor" -> jdbc.update("UPDATE deals SET doctor_id = (SELECT d.id FROM doctor d JOIN deals x ON x.id = ? "
-                    + "WHERE d.id = CAST(? AS uuid) AND d.active AND d.speciality = x.product), updated_at = ? WHERE id = ?",
+                    + "WHERE d.id = CAST(? AS uuid) AND d.active AND " + DOCTOR_OF_PRODUCT + " AND d.branch_id = x.branch_id), "
+                    + "updated_at = ? WHERE id = ?",
                     run.dealId(), uuidOrNull(value), at, run.dealId());
             case "lead.branch" -> {
                 UUID branch = uuidOrNull(value) == null ? null : UUID.fromString(value);
@@ -392,7 +399,8 @@ public class FlowEngine {
             case "contact.language" -> contactLanguage(run.contactId());
             case "lead.product" -> one("SELECT product FROM deals WHERE id = ?", run.dealId());
             case "lead.doctor" -> one("SELECT doctor_id::text FROM deals WHERE id = ?", run.dealId());
-            case "count.doctors" -> one("SELECT count(*)::text FROM doctor d JOIN deals x ON x.id = ? WHERE d.active AND d.speciality = x.product",
+            case "count.doctors" -> one("SELECT count(*)::text FROM doctor d JOIN deals x ON x.id = ? "
+                            + "WHERE d.active AND " + DOCTOR_OF_PRODUCT + " AND d.branch_id = x.branch_id",
                     run.dealId());
             case "count.branches" -> String.valueOf(leadBranch.activeBranches().size());
             default -> null;

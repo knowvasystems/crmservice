@@ -30,7 +30,7 @@ import java.util.UUID;
 public class DoctorController {
 
     public record DoctorRequest(String name, String speciality, List<String> languages, Integer slotMinutes, BigDecimal fee,
-                                Boolean active) {
+                                Boolean active, UUID branchId) {
     }
 
     public record ScheduleRequest(List<Block> blocks) {
@@ -51,10 +51,11 @@ public class DoctorController {
     }
 
     @GetMapping
-    public ResponseEntity<List<Map<String, Object>>> list(@RequestParam(required = false) String speciality,
+    public ResponseEntity<List<Map<String, Object>>> list(@RequestParam(required = false) UUID branchId,
+                                                          @RequestParam(required = false) String speciality,
                                                           @RequestParam(required = false) String language,
                                                           @RequestParam(defaultValue = "false") boolean all, Principal principal) {
-        return ResponseEntity.ok(doctors.list(currentUser.require(principal), speciality, language, all));
+        return ResponseEntity.ok(doctors.list(currentUser.require(principal), branchId, speciality, language, all));
     }
 
     @PostMapping
@@ -98,6 +99,6 @@ public class DoctorController {
     }
 
     private static Input toInput(DoctorRequest b) {
-        return new Input(b.name(), b.speciality(), b.languages(), b.slotMinutes(), b.fee(), b.active());
+        return new Input(b.name(), b.speciality(), b.languages(), b.slotMinutes(), b.fee(), b.active(), b.branchId());
     }
 }

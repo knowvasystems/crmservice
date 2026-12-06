@@ -48,8 +48,22 @@ class LeadBranchIT {
     @AfterEach
     void tearDown() {
         cleanLeads(jdbc);
+        jdbc.update("DELETE FROM " + SCHEMA + ".doctor WHERE name = 'TEST move doctor'");
         jdbc.update("DELETE FROM " + SCHEMA + ".user_branch WHERE branch_id IN (SELECT id FROM " + SCHEMA + ".branch WHERE code = 'TEST-SECOND')");
         jdbc.update("DELETE FROM " + SCHEMA + ".branch WHERE code = 'TEST-SECOND'");
+    }
+
+    @Test
+    void aMovedLeadLosesADoctorWhoDoesNotWorkAtTheNewBranch() {
+        UUID doctor = jdbc.queryForObject("INSERT INTO " + SCHEMA + ".doctor (tenant_id, name, speciality, languages, slot_minutes, fee, active, branch_id) "
+                + "VALUES (?, 'TEST move doctor', 'Move test', '{en}', 15, 500.00, true, ?) RETURNING id", UUID.class, TENANT, MAIN_BRANCH);
+        UUID lead = newLead(jdbc, null, null);
+        jdbc.update("UPDATE " + SCHEMA + ".deals SET doctor_id = ? WHERE id = ?", doctor, lead);
+
+        TenantContext.runAs(TENANT, () -> moves.moveToBranch(MANAGER_USER, lead, second, TestClockConfig.MONDAY_11_IST));
+
+        assertThat(branchOf(lead)).isEqualTo(second);
+        assertThat(jdbc.queryForObject("SELECT doctor_id FROM " + SCHEMA + ".deals WHERE id = ?", UUID.class, lead)).isNull();
     }
 
     @Test
