@@ -12,7 +12,8 @@ import java.util.List;
 
 /**
  * The two switches on the WhatsApp Billing tab (Settings, admins only). They are stored only; nothing reads them yet, so
- * turning one on does not change how messages are sent or alerts are raised. Stored as channel settings, one row each.
+ * turning one on does not change how messages are sent or alerts are raised. Each tenant keeps its own, one row each in the
+ * tenant's schema (table tenant_setting), so one tenant's choice never shows in another's.
  */
 @Service
 public class BillingSwitchService {
@@ -62,13 +63,13 @@ public class BillingSwitchService {
     }
 
     private boolean read(String name) {
-        List<String> rows = jdbc.query("SELECT value FROM common.channel_setting WHERE name = ?",
+        List<String> rows = jdbc.query("SELECT value FROM tenant_setting WHERE name = ?",
                 (rs, i) -> rs.getString("value"), name);
         return !rows.isEmpty() && "true".equals(rows.get(0));
     }
 
     private void store(String name, boolean on, UserRef caller) {
-        jdbc.update("INSERT INTO common.channel_setting (name, value, updated_by, updated_at) VALUES (?, ?, ?, ?) "
+        jdbc.update("INSERT INTO tenant_setting (name, value, updated_by, updated_at) VALUES (?, ?, ?, ?) "
                 + "ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = EXCLUDED.updated_at",
                 name, String.valueOf(on), caller.id(), Timestamp.from(clock.instant()));
     }

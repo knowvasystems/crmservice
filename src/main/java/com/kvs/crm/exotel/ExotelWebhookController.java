@@ -21,7 +21,7 @@ import java.util.Optional;
 
 /**
  * Exotel's two callbacks. Connect answers with the numbers to ring; Passthru reports how the call ended and is handled
- * by a job. Both need the shared secret in ?k=, and both find the tenant from the ExoPhone in To.
+ * by a job. Both find the tenant from the ExoPhone in To, and need that tenant's secret in ?k=.
  */
 @Slf4j
 @RestController
@@ -47,30 +47,26 @@ public class ExotelWebhookController {
 
     @GetMapping(value = "/connect", produces = MediaType.TEXT_PLAIN_VALUE)
     public ResponseEntity<String> connect(@RequestParam Map<String, String> all) {
-        if (!guard.allowed(all.get("k"))) {
+        // The secret belongs to the tenant that owns the ExoPhone, so that tenant is found first. An ExoPhone we do not own
+        // gets the same refusal as a wrong secret: there is no tenant secret to check it against.
+        Optional<String> tenant = tenantFor(all.get("To"));
+        if (tenant.isEmpty() || !guard.allowed(tenant.get(), all.get("k"))) {
+            log.warn("Exotel connect refused: unknown ExoPhone or wrong secret");
             return ResponseEntity.status(401).build();
         }
         Map<String, String> params = withoutSecret(all);
-        Optional<String> tenant = tenantFor(params.get("To"));
-        if (tenant.isEmpty()) {
-            log.warn("Exotel connect for an ExoPhone this service does not own");
-            return ResponseEntity.ok("");
-        }
         String numbersToRing = TenantContext.callAs(tenant.get(), () -> dial.dialList(params, Instant.now()));
         return ResponseEntity.ok(numbersToRing);
     }
 
     @GetMapping("/passthru")
     public ResponseEntity<Void> passthru(@RequestParam Map<String, String> all) {
-        if (!guard.allowed(all.get("k"))) {
+        Optional<String> tenant = tenantFor(all.get("To"));
+        if (tenant.isEmpty() || !guard.allowed(tenant.get(), all.get("k"))) {
+            log.warn("Exotel passthru refused: unknown ExoPhone or wrong secret");
             return ResponseEntity.status(401).build();
         }
         Map<String, String> params = withoutSecret(all);
-        Optional<String> tenant = tenantFor(params.get("To"));
-        if (tenant.isEmpty()) {
-            log.warn("Exotel passthru for an ExoPhone this service does not own");
-            return ResponseEntity.ok().build();
-        }
         byte[] body;
         try {
             body = json.writeValueAsBytes(params);

@@ -167,17 +167,25 @@ public class WhatsAppInboundProcessor {
         }, contactId);
     }
 
-    /** Tells the customer when the business next opens. A failed send is logged and never fails the inbound message. */
+    /**
+     * Tells the customer when the business next opens, in the tenant's own hours (business_hours). A failed send is logged and
+     * never fails the inbound message.
+     */
     private void afterHoursReply(UUID contactId, UUID conversationId, Instant now) {
         try {
-            String opening = DateTimeFormatter.ofPattern("EEE d MMM, h:mm a", Locale.ENGLISH)
-                    .format(hours.nextOpening(now).atZone(BusinessHours.ZONE));
-            String body = "Thanks for your message! We are open Mon to Sat, 10:00 AM to 7:00 PM IST. We will reply from " + opening + ".";
+            String body = afterHoursText(hours.week(), now);
             String metaId = messenger.sendText(contactId, body);
             messenger.recordBotMessage(conversationId, "text", body, metaId, now);
         } catch (RuntimeException e) {
             log.warn("After-hours reply not sent: {}", e.getMessage());
         }
+    }
+
+    /** The after-hours reply: the tenant's hours in words, and the next opening after now. */
+    static String afterHoursText(BusinessHours.Week week, Instant now) {
+        String opening = DateTimeFormatter.ofPattern("EEE d MMM, h:mm a", Locale.ENGLISH)
+                .format(week.nextOpening(now).atZone(BusinessHours.ZONE));
+        return "Thanks for your message! We are open " + week.describe() + ". We will reply from " + opening + ".";
     }
 
     /** Moves a message status forward only, because Meta can deliver status updates out of order. */

@@ -61,9 +61,17 @@ kvs:
     secret: ${JWT_SECRET}
   tenancy:
     enabled: true
-    # <tenant uuid>=<schema>: tenant acme's uuid and schema acmedata (database/master/02_common_data.sql)
+    # <tenant uuid>=<schema>: tenant acme's uuid and schema acmedata (database/master/02_common_data.sql). ms-core refuses to
+    # start with an empty map, so it always holds the first tenant. Every other tenant comes from the registry below: it needs
+    # no entry here and no restart (docs/plans/18-second-tenant.md, S3).
     schema-map: ${KVS_TENANCY_SCHEMA_MAP:b7e2c0a4-6f1d-4a3e-9c5b-0a0c0ac0ffee=acmedata}
     common-schema: common
+    # db: the ACTIVE rows of common.tenant_schemas are routed too, and a tenant paused in common.tenants is refused. They are
+    # reloaded every registry-refresh-seconds (5 at least), so a tenant made by onboard-tenant.ps1 works within that time.
+    # A map entry and a registry row for the same tenant must name the same schema: TenancyRegistryGuard stops the service at
+    # startup when they differ. KVS_TENANCY_REGISTRY=static turns the registry off (the map alone, as before release 2.3).
+    registry: ${KVS_TENANCY_REGISTRY:db}
+    registry-refresh-seconds: ${KVS_TENANCY_REGISTRY_REFRESH_SECONDS:30}
 
 logging:
   level:

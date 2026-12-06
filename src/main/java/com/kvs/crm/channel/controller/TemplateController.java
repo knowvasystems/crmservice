@@ -3,6 +3,7 @@ package com.kvs.crm.channel.controller;
 import com.kvs.crm.auth.service.UserDirectory.UserRef;
 import com.kvs.crm.channel.service.MetaCallException;
 import com.kvs.crm.channel.service.MetaError;
+import com.kvs.crm.channel.service.TemplateBindings;
 import com.kvs.crm.channel.service.TemplateService;
 import com.kvs.crm.channel.service.TemplateService.Template;
 import com.kvs.crm.channel.service.TemplateService.TemplateRequest;
@@ -39,17 +40,35 @@ public class TemplateController {
     public record VariablesBody(List<TemplateService.Variable> variables) {
     }
 
+    /** The template name for one system message. A blank name puts the default back. */
+    public record BindingBody(String purpose, String templateName) {
+    }
+
     private final TemplateService templates;
+    private final TemplateBindings bindings;
     private final CurrentUser currentUser;
 
-    public TemplateController(TemplateService templates, CurrentUser currentUser) {
+    public TemplateController(TemplateService templates, TemplateBindings bindings, CurrentUser currentUser) {
         this.templates = templates;
+        this.bindings = bindings;
         this.currentUser = currentUser;
     }
 
     @GetMapping
     public List<Template> list(Principal principal) {
         return templates.list(currentUser.require(principal));
+    }
+
+    /** Which template each system message (booking, password recovery, call consent, missed call) uses, for this tenant. Managers read. */
+    @GetMapping("/bindings")
+    public List<TemplateBindings.Binding> bindings(Principal principal) {
+        return bindings.list(currentUser.require(principal));
+    }
+
+    /** Binds a template name to a system message for this tenant. Admins only. */
+    @PutMapping("/bindings")
+    public TemplateBindings.Binding saveBinding(@RequestBody BindingBody body, Principal principal) {
+        return bindings.save(currentUser.require(principal), body.purpose(), body.templateName());
     }
 
     @PostMapping

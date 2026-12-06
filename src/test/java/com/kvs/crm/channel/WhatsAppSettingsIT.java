@@ -82,10 +82,15 @@ class WhatsAppSettingsIT {
     }
 
     private void clearSettings() {
-        jdbc.update("DELETE FROM common.channel_secret WHERE provider = 'WHATSAPP'");
-        jdbc.update("DELETE FROM common.channel_setting WHERE name = 'public_url'");
+        jdbc.update("DELETE FROM acmedata.channel_secret WHERE provider = 'WHATSAPP'");
+        jdbc.update("DELETE FROM common.platform_setting WHERE name = 'public_url'");
         jdbc.update("DELETE FROM acmedata.settings_audit WHERE area = 'whatsapp.app'");
         settings.invalidate();
+    }
+
+    /** What Settings shows of the test tenant's app values */
+    private ChannelSettings.AppState appState() {
+        return TenantContext.callAs(TENANT, settings::appState);
     }
 
     private static String sign(String secret, byte[] body) throws Exception {
@@ -96,23 +101,25 @@ class WhatsAppSettingsIT {
 
     @Test
     void nothingSavedRefusesEverything() throws Exception {
-        assertThat(settings.appSecret()).isEmpty();
-        assertThat(settings.verifyToken()).isEmpty();
-        assertThat(settings.appState().appSecret().set()).isFalse();
+        assertThat(settings.appSecrets()).isEmpty();
+        assertThat(settings.verifyTokens()).isEmpty();
+        assertThat(appState().appSecret().set()).isFalse();
         byte[] body = "{}".getBytes(StandardCharsets.UTF_8);
-        assertThat(verifier.isValid(body, sign("test-app-secret", body))).isFalse();
+        assertThat(verifier.tenantsSigned(body, sign("test-app-secret", body))).isEmpty();
         assertThat(verifier.verifyTokenMatches("test-verify-token")).isFalse();
     }
 
     @Test
-    void aSavedValueWinsAndTakesEffectAtOnce() {
+    void aSavedValueWinsAndTakesEffectAtOnce() throws Exception {
         save(admin, new SaveRequest("1234567890", SENTINEL_SECRET, SENTINEL_TOKEN));
 
-        assertThat(settings.appSecret()).isEqualTo(SENTINEL_SECRET);
+        assertThat(settings.appSecrets()).containsEntry(TENANT, SENTINEL_SECRET);
         assertThat(verifier.verifyTokenMatches(SENTINEL_TOKEN)).isTrue();
         assertThat(verifier.verifyTokenMatches("test-verify-token")).isFalse();
-        assertThat(settings.appState().appSecret().source()).isEqualTo("database");
-        assertThat(settings.appState().appId()).isEqualTo("1234567890");
+        byte[] body = "{}".getBytes(StandardCharsets.UTF_8);
+        assertThat(verifier.tenantsSigned(body, sign(SENTINEL_SECRET, body))).containsExactly(TENANT);
+        assertThat(appState().appSecret().source()).isEqualTo("database");
+        assertThat(appState().appId()).isEqualTo("1234567890");
     }
 
     @Test
@@ -120,21 +127,21 @@ class WhatsAppSettingsIT {
         save(admin, new SaveRequest(null, SENTINEL_SECRET, null));
         save(admin, new SaveRequest("", null, "another-token-123"));
 
-        assertThat(settings.appSecret()).isEqualTo(SENTINEL_SECRET);
-        assertThat(settings.verifyToken()).isEqualTo("another-token-123");
+        assertThat(settings.appSecrets()).containsEntry(TENANT, SENTINEL_SECRET);
+        assertThat(settings.verifyTokens()).containsEntry(TENANT, "another-token-123");
     }
 
     @Test
     void aSavedValueThatCannotBeDecryptedRefusesEverything() throws Exception {
-        jdbc.update("INSERT INTO common.channel_secret (provider, name, value_enc, updated_by) VALUES ('WHATSAPP', 'app_secret', 'v1:AAAA:BBBB', ?)",
+        jdbc.update("INSERT INTO acmedata.channel_secret (provider, name, value_enc, updated_by) VALUES ('WHATSAPP', 'app_secret', 'v1:AAAA:BBBB', ?)",
                 admin.id());
         settings.invalidate();
 
-        assertThat(settings.appSecret()).isEmpty();
-        assertThat(settings.appState().appSecret().usable()).isFalse();
+        assertThat(settings.appSecrets()).doesNotContainKey(TENANT);
+        assertThat(appState().appSecret().usable()).isFalse();
         // An unreadable saved value is not replaced by anything else: the signature is refused
         byte[] body = "{}".getBytes(StandardCharsets.UTF_8);
-        assertThat(verifier.isValid(body, sign("test-app-secret", body))).isFalse();
+        assertThat(verifier.tenantsSigned(body, sign("test-app-secret", body))).isEmpty();
     }
 
     @Test
@@ -145,7 +152,7 @@ class WhatsAppSettingsIT {
                 .satisfies(e -> assertThat(((ApiException) e).code()).isEqualTo("admins_only"));
         assertThatThrownBy(() -> save(manager, new SaveRequest(null, SENTINEL_SECRET, null)))
                 .isInstanceOf(ApiException.class);
-        assertThat(settings.appState().appSecret().set()).isFalse(); // nothing was saved
+        assertThat(appState().appSecret().set()).isFalse(); // nothing was saved
     }
 
     @Test
@@ -163,7 +170,7 @@ class WhatsAppSettingsIT {
         assertCode(() -> save(admin, new SaveRequest(null, "short", null)), "app_secret_too_short");
         assertCode(() -> save(admin, new SaveRequest(null, null, "abc")), "verify_token_length");
         assertCode(() -> save(admin, new SaveRequest("  ", "", null)), "nothing_to_save");
-        assertThat(settings.appState().appSecret().set()).isFalse(); // nothing was saved
+        assertThat(appState().appSecret().set()).isFalse(); // nothing was saved
     }
 
     private static void assertCode(Runnable action, String code) {
@@ -194,7 +201,7 @@ class WhatsAppSettingsIT {
             save(admin, new SaveRequest("1234567890", SENTINEL_SECRET, SENTINEL_TOKEN));
             view(admin);
             settings.invalidate();
-            settings.appSecret();
+            settings.appSecrets();
         } finally {
             root.detachAppender(captured);
         }
@@ -262,15 +269,30 @@ class WhatsAppSettingsIT {
     }
 
     @Test
-    void theCallbackAddressIsSavedOnlyAsAnHttpsOrigin() {
-        String saved = TenantContext.callAs(TENANT, () -> service.saveCallbackOrigin(admin, "https://new-host.example.test/"));
-        assertThat(saved).isEqualTo("https://new-host.example.test");
-        assertThat(TenantContext.callAs(TENANT, () -> service.publicOrigin())).isEqualTo("https://new-host.example.test");
+    void thePublicAddressIsThePlatformsAndNoTenantAdminCanChangeIt() {
+        // What the service uses when the operator has saved nothing (CRM_PUBLIC_URL, or none)
+        String fromEnvironment = TenantContext.callAs(TENANT, () -> service.publicOrigin());
 
-        assertCode(() -> TenantContext.callAs(TENANT, () -> service.saveCallbackOrigin(admin, "http://plain.example.test")), "callback_url_invalid");
-        assertCode(() -> TenantContext.callAs(TENANT, () -> service.saveCallbackOrigin(admin, "https://x.example.test/crmservice")), "callback_url_invalid");
-        assertCode(() -> TenantContext.callAs(TENANT, () -> service.saveCallbackOrigin(admin, "  ")), "callback_url_required");
-        assertCode(() -> TenantContext.callAs(TENANT, () -> service.saveCallbackOrigin(manager, "https://m.example.test")), "admins_only");
-        assertThat(TenantContext.callAs(TENANT, () -> service.publicOrigin())).isEqualTo("https://new-host.example.test");
+        // The operator's address wins over the variable; a trailing slash is dropped
+        jdbc.update("INSERT INTO common.platform_setting (name, value) VALUES ('public_url', 'https://operator-host.example.test/') "
+                + "ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value");
+        assertThat(TenantContext.callAs(TENANT, () -> service.publicOrigin())).isEqualTo("https://operator-host.example.test");
+        assertThat(settings.publicOrigin()).isEqualTo("https://operator-host.example.test");
+
+        // A tenant admin has no way to change it: the endpoint is gone, and the value stays
+        ResponseEntity<String> attempt = rest.exchange("/api/v1/channel/settings/whatsapp/public-url", HttpMethod.PUT,
+                new HttpEntity<>("{\"url\":\"https://tenant-admin.example.test\"}", bearer(ADMIN_EMAIL)), String.class);
+        assertThat(attempt.getStatusCode().is2xxSuccessful()).as(attempt.getBody()).isFalse();
+        assertThat(TenantContext.callAs(TENANT, () -> service.publicOrigin())).isEqualTo("https://operator-host.example.test");
+
+        // The Settings overview still shows the address, built from it
+        ResponseEntity<String> overview = rest.exchange("/api/v1/channel/settings/whatsapp", HttpMethod.GET,
+                new HttpEntity<>(bearer(ADMIN_EMAIL)), String.class);
+        assertThat(overview.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(overview.getBody()).contains("https://operator-host.example.test/crmservice/api/v1/public/webhooks/whatsapp");
+
+        // Removing the operator's row falls back to the environment again
+        jdbc.update("DELETE FROM common.platform_setting WHERE name = 'public_url'");
+        assertThat(TenantContext.callAs(TENANT, () -> service.publicOrigin())).isEqualTo(fromEnvironment);
     }
 }

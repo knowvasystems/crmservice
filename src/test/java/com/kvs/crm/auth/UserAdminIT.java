@@ -42,7 +42,7 @@ class UserAdminIT {
     @BeforeEach
     void removeEarlierTestUsers() {
         String newUsers = "(SELECT id FROM common.users WHERE email LIKE 'new-%@acme.example.test' OR email LIKE 'new-%@other.example.test')";
-        jdbc.update("DELETE FROM common.user_audit WHERE target_id IN " + newUsers + " OR actor_id IN " + newUsers);
+        jdbc.update("DELETE FROM acmedata.user_audit WHERE target_id IN " + newUsers + " OR actor_id IN " + newUsers);
         jdbc.update("DELETE FROM acmedata.user_branch WHERE user_id IN " + newUsers);
         jdbc.update("DELETE FROM acmedata.rep_profile WHERE user_id IN " + newUsers);
         jdbc.update("DELETE FROM common.users WHERE email LIKE 'new-%@acme.example.test' OR email LIKE 'new-%@other.example.test'");
@@ -226,7 +226,7 @@ class UserAdminIT {
         TenantContext.runAs(TENANT, () -> users.setActive(MANAGER_USER, added.userId(), false));
 
         List<String> actions = jdbc.queryForList(
-                "SELECT action FROM common.user_audit WHERE target_id = ? ORDER BY created_at, action", String.class, added.userId());
+                "SELECT action FROM acmedata.user_audit WHERE target_id = ? ORDER BY created_at, action", String.class, added.userId());
         assertThat(actions).containsExactlyInAnyOrder("CREATED", "RESET", "DEACTIVATED");
     }
 }

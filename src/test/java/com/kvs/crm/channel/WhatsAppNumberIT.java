@@ -85,7 +85,7 @@ class WhatsAppNumberIT {
     void startClean() {
         FakeMeta.reset();
         limiter.reset();
-        jdbc.update("DELETE FROM common.channel_secret WHERE provider = 'WHATSAPP'");
+        jdbc.update("DELETE FROM acmedata.channel_secret WHERE provider = 'WHATSAPP'");
         jdbc.update("DELETE FROM common.channel_number WHERE provider = 'WHATSAPP' AND external_id IN (?, ?)", PNID, OTHER_PNID);
         jdbc.update("DELETE FROM acmedata.whatsapp_config");
         jdbc.update("DELETE FROM acmedata.settings_audit WHERE area IN ('whatsapp.number', 'whatsapp.app')");

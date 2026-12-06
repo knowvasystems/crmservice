@@ -45,13 +45,15 @@ public class ManualAssignService {
         if (!"open".equals(status)) {
             throw ApiException.conflict("lead_closed", "Only open leads can be assigned");
         }
+        String tenant = TenantContext.current().orElseThrow(() -> new IllegalStateException("No tenant in context"));
+        // common.users holds every tenant's users: a lead may go only to this tenant's rep or manager
         Boolean isAssignable = jdbc.queryForObject(
-                "SELECT EXISTS (SELECT 1 FROM common.users WHERE id = ? AND role IN ('REP', 'MANAGER') AND active)", Boolean.class, toUser);
+                "SELECT EXISTS (SELECT 1 FROM common.users WHERE id = ? AND tenant_id = ? AND role IN ('REP', 'MANAGER') AND active)",
+                Boolean.class, toUser, tenant);
         if (!Boolean.TRUE.equals(isAssignable)) {
             throw ApiException.badRequest("not_a_rep", "The target is not an active rep or manager");
         }
 
-        String tenant = TenantContext.current().orElseThrow(() -> new IllegalStateException("No tenant in context"));
         Timestamp at = Timestamp.from(now);
         UUID from = jdbc.queryForObject("SELECT assigned_to FROM deals WHERE id = ?", UUID.class, dealId);
         jdbc.update("UPDATE deals SET assigned_to = ?, version = version + 1, updated_at = ? WHERE id = ?", toUser, at, dealId);

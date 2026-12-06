@@ -21,8 +21,8 @@ import java.util.Optional;
 import java.util.regex.Pattern;
 
 /**
- * The Exotel side of Settings: this tenant's ExoPhone, and the shared URL secret that Exotel sends back in the ?k= of its
- * two URLs. Rotating makes a new secret; the one before it keeps working for 24 hours, so the URLs saved in Exotel don't
+ * The Exotel side of Settings: this tenant's ExoPhones, and the tenant's own URL secret that Exotel sends back in the ?k= of
+ * its two URLs. Rotating makes a new secret; the one before it keeps working for 24 hours, so the URLs saved in Exotel don't
  * break at once. Only an admin may use it. The secret is never logged, and it is returned only by a rotation, once.
  */
 @Service
@@ -186,13 +186,14 @@ public class ExotelSettingsService {
         String encrypted = cipher.encrypt(secret);
         Instant now = clock.instant();
         Instant previousUntil = now.plus(ChannelSettings.ROTATION_GRACE);
+        // This tenant's own channel_secret table: another tenant's URL secret is never read or replaced here
         boolean hadSecret = !jdbc.queryForList(
-                "SELECT value_enc FROM common.channel_secret WHERE provider = ? AND name = 'url_secret'", String.class, PROVIDER).isEmpty();
+                "SELECT value_enc FROM channel_secret WHERE provider = ? AND name = 'url_secret'", String.class, PROVIDER).isEmpty();
         tx.executeWithoutResult(status -> {
             // The row being replaced becomes the previous secret, with its end time
-            jdbc.update("INSERT INTO common.channel_secret (provider, name, value_enc, previous_enc, previous_until, updated_by, updated_at) "
+            jdbc.update("INSERT INTO channel_secret (provider, name, value_enc, previous_enc, previous_until, updated_by, updated_at) "
                             + "VALUES (?, 'url_secret', ?, NULL, NULL, ?, ?) "
-                            + "ON CONFLICT (provider, name) DO UPDATE SET previous_enc = common.channel_secret.value_enc, "
+                            + "ON CONFLICT (provider, name) DO UPDATE SET previous_enc = channel_secret.value_enc, "
                             + "previous_until = ?, value_enc = EXCLUDED.value_enc, "
                             + "updated_by = EXCLUDED.updated_by, updated_at = EXCLUDED.updated_at",
                     PROVIDER, encrypted, caller.id(), Timestamp.from(now), Timestamp.from(previousUntil));

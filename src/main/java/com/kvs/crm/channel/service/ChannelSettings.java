@@ -1,11 +1,13 @@
 package com.kvs.crm.channel.service;
 
 import com.kvs.core.tenancy.TenantContext;
-import org.springframework.beans.factory.annotation.Value;
+import com.kvs.core.tenancy.TenantSchemaResolver;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowCallbackHandler;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -13,15 +15,20 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * The channel values the service uses. They come only from Settings, encrypted: the app-level WhatsApp values and the
- * Exotel URL secret from common.channel_secret, and each WhatsApp number's access token from the tenant's whatsapp_config.
- * A blank value refuses. The shared values are cached for 60 seconds, and a save clears the cache.
+ * The channel values the service uses. They come only from Settings, encrypted, and each tenant has its own: the Meta app
+ * values (app id, app secret, verify token) and the Exotel URL secret sit in the tenant's channel_secret table, and each
+ * WhatsApp number's access token in the tenant's whatsapp_config. A blank value refuses. A tenant's values are cached for 60
+ * seconds, and a save clears the cache.
  *
- * <p>The shared table is in the common schema, so the public webhooks can read it before the tenant is known.
+ * <p>The public webhooks run before the tenant is known, so the signature check tries every tenant's app secret
+ * ({@link #appSecrets()}) and the Exotel check takes the tenant first ({@link #acceptsExotelSecret}). The methods without a
+ * tenant argument ({@link #appState()}, {@link #urlSecretState()}) are for Settings, and read the current tenant's values.
  */
 @Slf4j
 @Component
@@ -57,46 +64,53 @@ public class ChannelSettings {
     private final JdbcTemplate jdbc;
     private final SecretCipher cipher;
     private final Clock clock;
+    private final TenantSchemaResolver tenants;
     private final String envPublicUrl;
-    private volatile Snapshot snapshot;
+    /** One snapshot per tenant, so a save by one tenant never reads or changes another's */
+    private final Map<String, Snapshot> snapshots = new ConcurrentHashMap<>();
 
-    public ChannelSettings(JdbcTemplate jdbc, SecretCipher cipher, Clock clock,
+    public ChannelSettings(JdbcTemplate jdbc, SecretCipher cipher, Clock clock, TenantSchemaResolver tenants,
                            @Value("${crm.public-url:}") String envPublicUrl) {
         this.jdbc = jdbc;
         this.cipher = cipher;
         this.clock = clock;
+        this.tenants = tenants;
         this.envPublicUrl = envPublicUrl;
     }
 
     /**
-     * The public origin of this service (no path), for the webhook and Exotel URLs: the address saved in Settings, else
-     * CRM_PUBLIC_URL. Null when neither is set. Read on each call, so a change applies at once.
+     * The public origin of this service (no path), for the webhook and Exotel URLs: the address the operator saved in
+     * common.platform_setting, else CRM_PUBLIC_URL. One for the whole platform; no tenant can change it. Null when neither is
+     * set. Read on each call, so a change applies at once.
      */
     public String publicOrigin() {
-        List<String> saved = jdbc.queryForList("SELECT value FROM common.channel_setting WHERE name = 'public_url'", String.class);
+        List<String> saved = jdbc.queryForList("SELECT value FROM common.platform_setting WHERE name = 'public_url'", String.class);
         String value = saved.isEmpty() ? envPublicUrl : saved.get(0);
         return value == null || value.isBlank() ? null : value.trim().replaceAll("/+$", "");
     }
 
-    /** The App Secret for the webhook signature check. Blank means refuse. */
-    public String appSecret() {
-        return value(WHATSAPP, "app_secret");
+    /**
+     * The usable App Secret of every tenant that has one, by tenant id, for the webhook signature check. A tenant with no
+     * secret, or one that cannot be decrypted, is left out, so it refuses everything. Must not be called inside a transaction.
+     */
+    public Map<String, String> appSecrets() {
+        return valuesOfAllTenants("app_secret");
     }
 
-    /** The token for the webhook handshake. Blank means refuse. */
-    public String verifyToken() {
-        return value(WHATSAPP, "verify_token");
+    /** The usable verify token of every tenant that has one, by tenant id, for the webhook handshake. Same rules as {@link #appSecrets()}. */
+    public Map<String, String> verifyTokens() {
+        return valuesOfAllTenants("verify_token");
     }
 
     /**
-     * True when the presented secret is the Exotel URL secret, or the one from before the last rotation and still inside
-     * its grace period. Compared in constant time. Blank or missing means refuse.
+     * True when the presented secret is the tenant's Exotel URL secret, or the one from before its last rotation and still
+     * inside its grace period. Compared in constant time. A blank or missing secret, or an unknown tenant, refuses.
      */
-    public boolean acceptsExotelSecret(String presented) {
-        if (presented == null || presented.isEmpty()) {
+    public boolean acceptsExotelSecret(String tenantId, String presented) {
+        if (presented == null || presented.isEmpty() || tenantId == null) {
             return false;
         }
-        Stored row = current().rows().get(key(EXOTEL, "url_secret"));
+        Stored row = snapshot(tenantId).rows().get(key(EXOTEL, "url_secret"));
         if (row == null) {
             return false;
         }
@@ -110,9 +124,9 @@ public class ChannelSettings {
         return match;
     }
 
-    /** What the Calls tab may show about the URL secret. Never the value. */
+    /** What the Calls tab may show about the current tenant's URL secret. Never the value. */
     public UrlSecretState urlSecretState() {
-        Stored row = current().rows().get(key(EXOTEL, "url_secret"));
+        Stored row = snapshot(currentTenant()).rows().get(key(EXOTEL, "url_secret"));
         if (row == null) {
             return new UrlSecretState(new SecretState(null, true, null, null), null);
         }
@@ -141,16 +155,17 @@ public class ChannelSettings {
         }
     }
 
-    /** What the settings page may show about the app-level values. */
+    /** What the settings page may show about the current tenant's app-level values. */
     public AppState appState() {
-        Stored id = current().rows().get(key(WHATSAPP, "app_id"));
+        Map<String, Stored> rows = snapshot(currentTenant()).rows();
+        Stored id = rows.get(key(WHATSAPP, "app_id"));
         String appId = id == null || !id.usable() ? null : id.value();
-        return new AppState(appId, state(WHATSAPP, "app_secret"), state(WHATSAPP, "verify_token"));
+        return new AppState(appId, state(rows, WHATSAPP, "app_secret"), state(rows, WHATSAPP, "verify_token"));
     }
 
-    /** Clears the cache. Called after a save commits, so the next request reads the new values. */
+    /** Clears every tenant's cache. Called after a save commits, so the next request reads the new values. */
     public void invalidate() {
-        snapshot = null;
+        snapshots.clear();
     }
 
     private static String key(String provider, String name) {
@@ -161,29 +176,61 @@ public class ChannelSettings {
         return MessageDigest.isEqual(expected.getBytes(StandardCharsets.UTF_8), given.getBytes(StandardCharsets.UTF_8));
     }
 
-    private String value(String provider, String name) {
-        Stored row = current().rows().get(key(provider, name));
-        return row == null || !row.usable() ? "" : row.value();
-    }
-
-    private SecretState state(String provider, String name) {
-        Stored row = current().rows().get(key(provider, name));
+    private static SecretState state(Map<String, Stored> rows, String provider, String name) {
+        Stored row = rows.get(key(provider, name));
         if (row == null) {
             return new SecretState(null, true, null, null);
         }
         return new SecretState("database", row.usable(), row.updatedAt(), row.updatedBy());
     }
 
-    private Snapshot current() {
-        Snapshot s = snapshot;
+    private static String currentTenant() {
+        return TenantContext.current().orElseThrow(() -> new IllegalStateException("No tenant in context"));
+    }
+
+    private Map<String, String> valuesOfAllTenants(String name) {
+        Map<String, String> values = new LinkedHashMap<>();
+        for (String tenantId : tenants.schemas().keySet()) {
+            if (tenants.isSuspended(tenantId)) {
+                continue;
+            }
+            try {
+                Stored row = snapshot(tenantId).rows().get(key(WHATSAPP, name));
+                if (row != null && row.usable() && !row.value().isBlank()) {
+                    values.put(tenantId, row.value());
+                }
+            } catch (RuntimeException e) {
+                // One tenant's broken schema must not stop the others' webhooks; that tenant is refused until it is fixed
+                log.error("The channel settings of tenant {} cannot be read: {}", tenantId, e.getMessage());
+            }
+        }
+        return values;
+    }
+
+    private Snapshot snapshot(String tenantId) {
+        String id = tenantId.toLowerCase(); // the tenant registry keeps ids in lower case
+        Snapshot s = snapshots.get(id);
         if (s == null || Duration.between(s.loadedAt(), clock.instant()).compareTo(TTL) > 0) {
-            s = load();
-            snapshot = s;
+            s = load(id);
+            snapshots.put(id, s);
         }
         return s;
     }
 
-    private Snapshot load() {
+    /** Reads one tenant's channel_secret rows from that tenant's schema */
+    private Snapshot load(String tenantId) {
+        String active = TenantContext.currentOrNull();
+        if (tenantId.equalsIgnoreCase(active)) {
+            return read(tenantId);
+        }
+        if (TransactionSynchronizationManager.isActualTransactionActive()) {
+            // A transaction keeps the connection it started with, so it cannot see another tenant's schema
+            throw new IllegalStateException("Another tenant's channel settings cannot be read inside a transaction");
+        }
+        return TenantContext.callAs(tenantId, () -> read(tenantId));
+    }
+
+    private Snapshot read(String tenantId) {
         Map<String, Stored> rows = new HashMap<>();
         RowCallbackHandler each = rs -> {
             String provider = rs.getString("provider");
@@ -194,7 +241,8 @@ public class ChannelSettings {
                 plain = cipher.decrypt(rs.getString("value_enc"));
                 usable = true;
             } catch (RuntimeException e) {
-                log.error("Saved {} setting '{}' cannot be decrypted and is treated as not set. Check CRM_ENCRYPTION_KEY.", provider, name);
+                log.error("Saved {} setting '{}' of tenant {} cannot be decrypted and is treated as not set. Check CRM_ENCRYPTION_KEY.",
+                        provider, name, tenantId);
                 plain = "";
                 usable = false;
             }
@@ -204,7 +252,7 @@ public class ChannelSettings {
                 try {
                     previous = cipher.decrypt(previousEnc);
                 } catch (RuntimeException e) {
-                    log.error("The previous {} setting '{}' cannot be decrypted and is no longer accepted.", provider, name);
+                    log.error("The previous {} setting '{}' of tenant {} cannot be decrypted and is no longer accepted.", provider, name, tenantId);
                 }
             }
             Instant previousUntil = rs.getTimestamp("previous_until") == null ? null : rs.getTimestamp("previous_until").toInstant();
@@ -212,7 +260,7 @@ public class ChannelSettings {
                     rs.getString("by_name"), previous, previousUntil));
         };
         jdbc.query("SELECT s.provider, s.name, s.value_enc, s.previous_enc, s.previous_until, s.updated_at, u.name AS by_name "
-                + "FROM common.channel_secret s LEFT JOIN common.users u ON u.id = s.updated_by", each);
+                + "FROM channel_secret s LEFT JOIN common.users u ON u.id = s.updated_by", each);
         return new Snapshot(rows, clock.instant());
     }
 }

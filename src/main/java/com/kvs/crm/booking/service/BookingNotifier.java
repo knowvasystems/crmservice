@@ -2,6 +2,8 @@ package com.kvs.crm.booking.service;
 
 import com.kvs.core.tenancy.TenantContext;
 import com.kvs.crm.channel.service.ContactMessenger;
+import com.kvs.crm.channel.service.TemplateBindings;
+import com.kvs.crm.channel.service.TemplateBindings.Purpose;
 import com.kvs.crm.channel.service.TemplateService;
 import com.kvs.crm.channel.service.TemplateService.Filled;
 import com.kvs.crm.channel.service.TemplateService.Template;
@@ -39,23 +41,28 @@ public class BookingNotifier {
     }
 
     private final ContactMessenger messenger;
-    private final BookingSettings settings;
+    private final TemplateBindings bindings;
     private final TemplateService templates;
     private final JdbcTemplate jdbc;
     private final Clock clock;
 
-    public BookingNotifier(ContactMessenger messenger, BookingSettings settings, TemplateService templates, JdbcTemplate jdbc,
+    public BookingNotifier(ContactMessenger messenger, TemplateBindings bindings, TemplateService templates, JdbcTemplate jdbc,
                            Clock clock) {
         this.messenger = messenger;
-        this.settings = settings;
+        this.bindings = bindings;
         this.templates = templates;
         this.jdbc = jdbc;
         this.clock = clock;
     }
 
-    /** The approved template name used for this message */
+    /** The approved template name used for this message: the tenant's own binding, else the default. Runs in the tenant's context. */
     public String templateName(Use use) {
-        return settings.templateName(use);
+        return bindings.name(switch (use) {
+            case CONFIRMATION -> Purpose.BOOKING_CONFIRMATION;
+            case RESCHEDULED -> Purpose.BOOKING_RESCHEDULED;
+            case REMINDER -> Purpose.BOOKING_REMINDER;
+            case CANCELLED -> Purpose.BOOKING_CANCELLED;
+        });
     }
 
     /** True when WhatsApp accepted the message */

@@ -6,6 +6,8 @@ import com.kvs.crm.auth.service.UserDirectory.UserRef;
 import com.kvs.crm.channel.service.ChannelSettings;
 import com.kvs.crm.channel.service.MetaCallException;
 import com.kvs.crm.channel.service.MetaGraph;
+import com.kvs.crm.channel.service.TemplateBindings;
+import com.kvs.crm.channel.service.TemplateBindings.Purpose;
 import com.kvs.crm.channel.service.TemplateService;
 import com.kvs.crm.contact.entity.Contact;
 import com.kvs.crm.contact.service.ContactService;
@@ -58,15 +60,17 @@ public class WhatsAppCallService {
     private final com.kvs.crm.channel.service.ContactMessenger messenger;
     private final com.kvs.crm.channel.service.SendingNumber sendingNumber;
     private final com.kvs.crm.channel.service.TemplateService templates;
+    private final TemplateBindings bindings;
 
     public WhatsAppCallService(JdbcTemplate jdbc, ContactService contacts, ConversationService conversations, LeadService leads,
                                LeadBranch leadBranch, RoutingEngine routing, MetaGraph meta, ChannelSettings settings,
                                ApplicationEventPublisher events, Clock clock,
                                com.kvs.crm.channel.service.ContactMessenger messenger, com.kvs.crm.channel.service.SendingNumber sendingNumber,
-                               com.kvs.crm.channel.service.TemplateService templates) {
+                               com.kvs.crm.channel.service.TemplateService templates, TemplateBindings bindings) {
         this.messenger = messenger;
         this.sendingNumber = sendingNumber;
         this.templates = templates;
+        this.bindings = bindings;
         this.jdbc = jdbc;
         this.contacts = contacts;
         this.conversations = conversations;
@@ -91,8 +95,6 @@ public class WhatsAppCallService {
     static final String PERMISSION_TEXT = "May we call you on WhatsApp about your enquiry?";
     /** The same question in Hindi, for a contact whose language the bot set to hi. WhatsApp's own buttons stay as Meta sets them. */
     static final String PERMISSION_TEXT_HI = "क्या हम आपकी पूछताछ के बारे में WhatsApp पर आपको कॉल कर सकते हैं?";
-    /** The Hindi call-consent template, sent outside the 24-hour window (plan 14). Its buttons are the answers. */
-    static final String CONSENT_TEMPLATE_HI = "call_consent_hi";
     /** How long the connect webhook of a call out waits for the call's row (Meta can answer before our insert commits) */
     private static final int ROW_WAIT_TRIES = 15;
 
@@ -330,7 +332,7 @@ public class WhatsAppCallService {
     private boolean consentSentWithin24h(Target t) {
         Integer count = jdbc.queryForObject("SELECT COUNT(*) FROM messages WHERE conversation_id = ? AND created_at > ? AND template_name IS NOT NULL "
                         + "AND (template_name = ? OR template_name IN (SELECT name FROM whatsapp_template WHERE call_permission))",
-                Integer.class, t.conversationId(), Timestamp.from(clock.instant().minus(Duration.ofHours(24))), CONSENT_TEMPLATE_HI);
+                Integer.class, t.conversationId(), Timestamp.from(clock.instant().minus(Duration.ofHours(24))), consentTemplateName());
         return count != null && count > 0;
     }
 
@@ -383,7 +385,15 @@ public class WhatsAppCallService {
         if (permission.isPresent() || !"hi".equals(lang)) {
             return permission;
         }
-        return templates.approvedNamed(waba, CONSENT_TEMPLATE_HI, "hi");
+        return templates.approvedNamed(waba, consentTemplateName(), "hi");
+    }
+
+    /**
+     * The Hindi call-consent template (plan 14), sent outside the 24-hour window. Its buttons are the answers. The name is the
+     * tenant's own binding (Settings -> Templates), else call_consent_hi.
+     */
+    private String consentTemplateName() {
+        return bindings.name(Purpose.CALL_CONSENT_HI);
     }
 
     /** Outside the 24-hour window: the approved call-consent template, recorded in the conversation as sent by this rep */

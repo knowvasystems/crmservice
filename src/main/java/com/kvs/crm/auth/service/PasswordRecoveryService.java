@@ -1,5 +1,6 @@
 package com.kvs.crm.auth.service;
 
+import com.kvs.core.tenancy.TenantContext;
 import com.kvs.crm.auth.service.AuthService.Recovery;
 import com.kvs.crm.web.ApiException;
 import jakarta.annotation.PreDestroy;
@@ -137,8 +138,10 @@ public class PasswordRecoveryService {
         }
         jdbc.update("UPDATE common.users SET password_hash = ?, must_change_password = false, temp_password_expires_at = NULL, "
                 + "token_version = token_version + 1 WHERE id = ?", encoder.encode(newPassword), who.id());
-        jdbc.update("INSERT INTO common.user_audit (tenant_id, actor_id, target_id, action) VALUES (?, ?, ?, 'PASSWORD_RECOVERED')",
-                who.tenantId(), who.id(), who.id());
+        // The recovery is found across tenants, so the user's tenant is set here for the tenant's own log (S6)
+        TenantContext.runAs(who.tenantId(), () -> jdbc.update(
+                "INSERT INTO user_audit (tenant_id, actor_id, target_id, action) VALUES (?, ?, ?, 'PASSWORD_RECOVERED')",
+                who.tenantId(), who.id(), who.id()));
         auth.clearSignInLock(identifier);
     }
 

@@ -11,6 +11,7 @@ import com.kvs.crm.booking.service.DoctorService;
 import com.kvs.crm.booking.service.DoctorService.Input;
 import com.kvs.crm.booking.service.ReminderService;
 import com.kvs.crm.booking.service.SlotService;
+import com.kvs.crm.channel.service.TemplateBindings;
 import com.kvs.crm.channel.service.WhatsAppClient;
 import com.kvs.crm.sales.service.LeadStageService;
 import com.kvs.crm.sales.service.LeadStageService.Patch;
@@ -68,6 +69,7 @@ class BookingIT {
     @Autowired SlotService slots;
     @Autowired LeadStageService leadStages;
     @Autowired ReminderService reminders;
+    @Autowired TemplateBindings bindings;
     @Autowired JdbcTemplate jdbc;
 
     /** The WhatsApp client is replaced, so no message reaches Meta. Tests choose whether a send succeeds. */
@@ -98,6 +100,8 @@ class BookingIT {
 
     private void cleanAll() {
         cleanLeads(jdbc);
+        jdbc.update("DELETE FROM " + SCHEMA + ".template_binding");
+        jdbc.update("DELETE FROM " + SCHEMA + ".settings_audit WHERE area = 'channel.template_binding'");
         jdbc.update("DELETE FROM " + SCHEMA + ".doctor_time_off WHERE doctor_id IN (SELECT id FROM " + SCHEMA
                 + ".doctor WHERE name LIKE '" + DOCTOR_PREFIX + "%')");
         jdbc.update("DELETE FROM " + SCHEMA + ".doctor_schedule WHERE doctor_id IN (SELECT id FROM " + SCHEMA
@@ -465,6 +469,47 @@ class BookingIT {
         String type = jdbc.queryForObject("SELECT content_type FROM " + SCHEMA + ".messages "
                 + "WHERE sender_type = 'bot' AND message_id = 'wamid.TEMPLATE1'", String.class);
         assertThat(type).isEqualTo("template");
+    }
+
+    /** The same four variables the default confirmation template has: name, doctor, date and time, reference */
+    private static final String CONFIRMATION_VARIABLES = "[{\"index\":1,\"source\":\"CUSTOMER_FIRST_NAME\",\"example\":\"Asha\"},"
+            + "{\"index\":2,\"source\":\"DOCTOR\",\"example\":\"Dr Mehta\"},"
+            + "{\"index\":3,\"source\":\"APPOINTMENT_DATETIME\",\"example\":\"5 Dec 2026, 10:30 AM\"},"
+            + "{\"index\":4,\"source\":\"APPOINTMENT_REF\",\"example\":\"3F9A1C2B\"}]";
+
+    private UserRef admin() {
+        return new UserRef(jdbc.queryForObject("SELECT id FROM common.users WHERE email = 'admin@test'", UUID.class), "ADMIN");
+    }
+
+    @Test
+    void aConfirmationUsesTheTemplateNameTheTenantBound() {
+        approvedTemplate("clinic_booked", "Hi {{1}}, your appointment with {{2}} is booked for {{3}} ({{4}}).", CONFIRMATION_VARIABLES);
+        asRun(() -> bindings.save(admin(), "BOOKING_CONFIRMATION", "clinic_booked"));
+        when(whatsapp.sendTemplate(any(), any(), any(), any(), any())).thenReturn("wamid.OWN1");
+        UUID contact = contact(jdbc, nextPhone(), null);
+        UUID lead = lead(jdbc, contact, null);
+        conversationFor(contact, NOW.minus(Duration.ofHours(30)));
+
+        UUID appt = as(() -> appointments.book(MANAGER_USER, new BookRequest(lead, doctor, at(8, 11, 0), null, true)));
+
+        verify(whatsapp).sendTemplate(any(), any(), eq("clinic_booked"), any(), any());
+        verify(whatsapp, never()).sendTemplate(any(), any(), eq("rn_appointment_confirmed"), any(), any());
+        assertThat(eventTypes(appt)).doesNotContain("NOTIFY_FAILED");
+    }
+
+    @Test
+    void aBoundNameThatIsNotApprovedInTheAccountIsReportedNotSent() {
+        asRun(() -> bindings.save(admin(), "BOOKING_CONFIRMATION", "not_in_this_account"));
+        UUID contact = contact(jdbc, nextPhone(), null);
+        UUID lead = lead(jdbc, contact, null);
+        conversationFor(contact, NOW.minus(Duration.ofHours(30)));
+
+        UUID appt = as(() -> appointments.book(MANAGER_USER, new BookRequest(lead, doctor, at(8, 11, 0), null, true)));
+
+        verify(whatsapp, never()).sendTemplate(any(), any(), any(), any(), any());
+        assertThat(eventTypes(appt)).contains("NOTIFY_FAILED");
+        assertThat(jdbc.queryForObject("SELECT string_agg(coalesce(note, ''), ' ') FROM " + SCHEMA
+                + ".appointment_event WHERE appointment_id = ? AND type = 'NOTIFY_FAILED'", String.class, appt)).contains("not_in_this_account");
     }
 
     /**

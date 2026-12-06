@@ -167,17 +167,8 @@ public class WhatsAppSettingsController {
         return ResponseEntity.noContent().build();
     }
 
-    /** The public address for the callback and the Exotel URLs. Saved here, so it can change during dev. */
-    public record OriginBody(String url) {
-    }
-
-    @PutMapping("/public-url")
-    public Map<String, String> savePublicUrl(@RequestBody OriginBody body, Principal principal) {
-        UserRef caller = currentUser.require(principal);
-        limiter.check(caller.id());
-        String origin = app.saveCallbackOrigin(caller, body.url());
-        return Map.of("origin", origin, "webhookUrl", origin + contextPath + "/api/v1/public/webhooks/whatsapp");
-    }
+    // The public address of the service (the callback and the Exotel URLs) has no endpoint here: it is one for the whole platform,
+    // so no tenant admin may change it. Settings only shows it (Overview.webhookUrl); the operator sets it (plan 18, B2).
 
     /** The Billing tab's two switches. */
     @GetMapping("/billing")

@@ -242,7 +242,8 @@ public class UserAdminService {
     }
 
     private void audit(String tenant, UUID actor, UUID target, String action) {
-        jdbc.update("INSERT INTO common.user_audit (tenant_id, actor_id, target_id, action) VALUES (?, ?, ?, ?)",
+        // The tenant's own log (its schema, by the tenant in context; docs/plans/18-second-tenant.md, S6)
+        jdbc.update("INSERT INTO user_audit (tenant_id, actor_id, target_id, action) VALUES (?, ?, ?, ?)",
                 tenant, actor, target, action);
     }
 

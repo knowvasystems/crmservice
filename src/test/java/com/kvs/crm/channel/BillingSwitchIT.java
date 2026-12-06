@@ -34,7 +34,7 @@ class BillingSwitchIT {
 
     @BeforeEach
     void startClean() {
-        jdbc.update("DELETE FROM common.channel_setting WHERE name IN ('billing_template_outside_window', 'billing_spend_alert')");
+        jdbc.update("DELETE FROM acmedata.tenant_setting WHERE name IN ('billing_template_outside_window', 'billing_spend_alert')");
         jdbc.update("DELETE FROM acmedata.settings_audit WHERE area = 'channel.billing'");
         admin = userRef("admin@test", "ADMIN");
         manager = userRef("manager@test", "MANAGER");

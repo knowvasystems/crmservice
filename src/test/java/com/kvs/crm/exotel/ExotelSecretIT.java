@@ -63,7 +63,7 @@ class ExotelSecretIT {
 
     @BeforeEach
     void startClean() {
-        jdbc.update("DELETE FROM common.channel_secret WHERE provider = 'EXOTEL'");
+        jdbc.update("DELETE FROM acmedata.channel_secret WHERE provider = 'EXOTEL'");
         jdbc.update("DELETE FROM acmedata.exotel_config");
         jdbc.update("DELETE FROM common.channel_number WHERE provider = 'EXOTEL' AND external_id IN (?, ?)", DIGITS(EXOPHONE), DIGITS(OTHER_EXOPHONE));
         jdbc.update("DELETE FROM acmedata.settings_audit WHERE area = 'exotel'");
@@ -100,7 +100,7 @@ class ExotelSecretIT {
         assertForbidden(() -> inTenant(() -> exotel.view(rep)));
         assertForbidden(() -> inTenant(() -> exotel.saveExophone(manager, EXOPHONE)));
         assertForbidden(() -> inTenant(() -> exotel.rotateSecret(rep)));
-        assertThat(settings.urlSecretState().current().set()).isFalse();
+        assertThat(inTenant(settings::urlSecretState).current().set()).isFalse();
     }
 
     private static void assertForbidden(Runnable action) {
@@ -145,10 +145,13 @@ class ExotelSecretIT {
         assertThat(first.connectUrl()).isEqualTo(BASE + "/connect?k=" + secret);
         assertThat(first.passthruUrl()).isEqualTo(BASE + "/passthru?k=" + secret);
         assertThat(first.previousSecretValidUntil()).as("the first secret has nothing before it").isNull();
-        assertThat(guard.allowed(secret)).isTrue();
-        assertThat(guard.allowed(secret.substring(1))).isFalse();
-        assertThat(guard.allowed("")).isFalse();
-        assertThat(guard.allowed(null)).isFalse();
+        assertThat(guard.allowed(TENANT, secret)).isTrue();
+        assertThat(guard.allowed(TENANT, secret.substring(1))).isFalse();
+        assertThat(guard.allowed(TENANT, "")).isFalse();
+        assertThat(guard.allowed(TENANT, null)).isFalse();
+        // The secret belongs to its tenant: it opens nothing for a tenant that has none, or for no tenant
+        assertThat(guard.allowed("another-tenant", secret)).isFalse();
+        assertThat(guard.allowed(null, secret)).isFalse();
     }
 
     @Test
@@ -159,15 +162,15 @@ class ExotelSecretIT {
 
         Instant until = after.previousSecretValidUntil();
         assertThat(until).isBetween(clock.instant().plus(Duration.ofHours(23)), clock.instant().plus(Duration.ofHours(24).plusSeconds(60)));
-        assertThat(guard.allowed(before)).isTrue();
-        assertThat(guard.allowed(current)).isTrue();
+        assertThat(guard.allowed(TENANT, before)).isTrue();
+        assertThat(guard.allowed(TENANT, current)).isTrue();
         assertThat(inTenant(() -> exotel.view(admin)).previousSecretValidUntil()).isNotNull();
 
         // The grace period is over: the old secret is refused, the new one still works
-        jdbc.update("UPDATE common.channel_secret SET previous_until = now() - interval '1 minute' WHERE provider = 'EXOTEL' AND name = 'url_secret'");
+        jdbc.update("UPDATE acmedata.channel_secret SET previous_until = now() - interval '1 minute' WHERE provider = 'EXOTEL' AND name = 'url_secret'");
         settings.invalidate();
-        assertThat(guard.allowed(before)).isFalse();
-        assertThat(guard.allowed(current)).isTrue();
+        assertThat(guard.allowed(TENANT, before)).isFalse();
+        assertThat(guard.allowed(TENANT, current)).isTrue();
     }
 
     @Test
@@ -192,7 +195,7 @@ class ExotelSecretIT {
             secret = secretIn(inTenant(() -> exotel.rotateSecret(admin)).connectUrl());
             inTenant(() -> exotel.view(admin));
             settings.invalidate();
-            guard.allowed(secret);
+            guard.allowed(TENANT, secret);
         } finally {
             root.detachAppender(captured);
         }
@@ -201,15 +204,31 @@ class ExotelSecretIT {
     }
 
     @Test
-    void theWebhookAnswersOnlyTheRightSecret() {
-        String secret = secretIn(inTenant(() -> exotel.rotateSecret(admin)).connectUrl());
+    void theWebhookFindsTheTenantFirstAndAnswersOnlyItsSecret() {
+        inTenant(() -> exotel.saveExophone(admin, EXOPHONE));
+        String secret = secretIn(inTenant(() -> exotel.rotateSecret(admin)).passthruUrl());
+        // The ExoPhone is sent as digits: the webhook keeps only the digits of To, and a "+" or "%2B" in a URL string is easy to mangle
+        String to = "&To=" + DIGITS(EXOPHONE) + "&CallSid=exotel-secret-it";
+        String passthru = "/api/v1/public/webhooks/exotel/passthru?k=";
 
-        // An ExoPhone this service does not own: a valid secret gets an empty answer, a wrong one is refused
-        ResponseEntity<String> good = rest.getForEntity("/api/v1/public/webhooks/exotel/connect?k=" + secret + "&To=%2B919999999999&CallSid=x", String.class);
-        ResponseEntity<String> wrong = rest.getForEntity("/api/v1/public/webhooks/exotel/connect?k=nope&To=%2B919999999999&CallSid=x", String.class);
-
-        assertThat(good.getStatusCode()).isEqualTo(HttpStatus.OK);
-        assertThat(wrong.getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
+        try {
+            // Our ExoPhone and its tenant's secret: accepted (the event is stored for the job)
+            assertThat(rest.getForEntity(passthru + secret + to, String.class).getStatusCode()).isEqualTo(HttpStatus.OK);
+            // Our ExoPhone, a wrong or missing secret: refused
+            assertThat(rest.getForEntity(passthru + "nope" + to, String.class).getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
+            assertThat(rest.getForEntity("/api/v1/public/webhooks/exotel/connect?" + to.substring(1), String.class).getStatusCode())
+                    .isEqualTo(HttpStatus.UNAUTHORIZED);
+            // An ExoPhone this service does not own: there is no tenant secret to check, so even a real secret is refused
+            assertThat(rest.getForEntity(passthru + secret + "&To=919999999999&CallSid=x", String.class).getStatusCode())
+                    .isEqualTo(HttpStatus.UNAUTHORIZED);
+            assertThat(rest.getForEntity("/api/v1/public/webhooks/exotel/connect?k=" + secret + "&To=919999999999&CallSid=x", String.class)
+                    .getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
+            assertThat(jdbc.queryForObject("SELECT count(*) FROM acmedata.webhook_event WHERE source = 'EXOTEL' AND payload->>'CallSid' = 'exotel-secret-it'",
+                    Integer.class)).isEqualTo(1);
+        } finally {
+            jdbc.update("DELETE FROM acmedata.job WHERE job_type = ?", ExotelPassthruJob.TYPE);
+            jdbc.update("DELETE FROM acmedata.webhook_event WHERE source = 'EXOTEL' AND payload->>'CallSid' = 'exotel-secret-it'");
+        }
     }
 
     @Test

@@ -27,8 +27,9 @@ import java.util.Optional;
 import java.util.Set;
 
 /**
- * Meta's WhatsApp callback. The GET answers the subscription handshake. The POST checks the signature over the raw body,
- * stores the event and queues its job for the tenant that owns the phone_number_id, then answers 200 quickly.
+ * Meta's WhatsApp callback. The GET answers the subscription handshake. The POST checks the signature over the raw body
+ * against each tenant's own app secret, stores the event and queues its job for the tenant that owns the phone_number_id
+ * (only when that tenant's secret signed it), then answers 200 quickly.
  */
 @Slf4j
 @RestController
@@ -70,7 +71,9 @@ public class WhatsAppWebhookController {
     @PostMapping
     public ResponseEntity<Void> receive(@RequestBody byte[] rawBody,
                                         @RequestHeader(value = "X-Hub-Signature-256", required = false) String signature) {
-        if (!signatures.isValid(rawBody, signature)) {
+        // Each tenant has its own Meta app secret: the body is signed by the app of the tenant it is for
+        Set<String> signedBy = signatures.tenantsSigned(rawBody, signature);
+        if (signedBy.isEmpty()) {
             return ResponseEntity.status(401).build();
         }
         JsonNode root;
@@ -80,6 +83,11 @@ public class WhatsAppWebhookController {
             return ResponseEntity.badRequest().build();
         }
         for (String tenantId : tenantsFor(root)) {
+            if (!signedBy.contains(tenantId.toLowerCase())) {
+                // Signed by another tenant's app, so it is not accepted for this one. Answered 200 like an unowned number, but not silent.
+                log.warn("WhatsApp event for tenant {} was signed only by tenant(s) {}; dropped", tenantId, signedBy);
+                continue;
+            }
             TenantContext.runAs(tenantId, () -> intake.store(PROVIDER, rawBody, WhatsAppInboundJob.TYPE));
             TenantContext.runAs(tenantId, () -> ringNow(root));
         }

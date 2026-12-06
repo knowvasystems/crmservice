@@ -18,8 +18,9 @@ import java.util.List;
 import java.util.regex.Pattern;
 
 /**
- * Reads and saves the WhatsApp app-level values (App ID, App Secret, Verify Token) for the admin Settings page. Only an
- * ADMIN may use it. Secrets are written encrypted and are never returned: the view says only whether a value is set,
+ * Reads and saves the WhatsApp app-level values (App ID, App Secret, Verify Token) of the caller's tenant for the admin
+ * Settings page. Only an ADMIN may use it. Each tenant keeps its own values in its own schema, so saving here never changes
+ * another tenant's. Secrets are written encrypted and are never returned: the view says only whether a value is set,
  * where it came from and who changed it. The audit row names the fields changed, never their values.
  */
 @Service
@@ -28,7 +29,6 @@ public class WhatsAppAppSettingsService {
     static final String AREA = "whatsapp.app";
     static final String PROVIDER = "WHATSAPP";
     private static final Pattern APP_ID = Pattern.compile("^[0-9]{5,20}$");
-    private static final Pattern ORIGIN = Pattern.compile("^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?$");
 
     /** What the page may show about one secret. */
     public record SecretView(boolean set, String source, boolean usable, Instant updatedAt, String updatedBy) {
@@ -57,31 +57,12 @@ public class WhatsAppAppSettingsService {
         this.access = access;
     }
 
-    /** The public origin of this service, as Settings shows it: saved in Settings, else CRM_PUBLIC_URL. */
+    /**
+     * The public origin of this service, as Settings shows it (read only): the address the operator saved in
+     * common.platform_setting, else CRM_PUBLIC_URL. It is one for the whole platform, so no tenant admin can change it.
+     */
     public String publicOrigin() {
         return settings.publicOrigin();
-    }
-
-    /**
-     * Saves the public origin (scheme and host, no path) that the webhook and Exotel URLs are built from. Only https is
-     * accepted, because Meta calls the callback over https.
-     */
-    public String saveCallbackOrigin(UserRef caller, String url) {
-        access.requireAdmin(caller);
-        String origin = url == null ? "" : url.trim().replaceAll("/+$", "");
-        if (origin.isEmpty()) {
-            throw ApiException.badRequest("callback_url_required", "Enter the public address, for example https://crm.example.com.");
-        }
-        if (!ORIGIN.matcher(origin).matches()) {
-            throw ApiException.badRequest("callback_url_invalid",
-                    "Use the public address only, starting with https, for example https://crm.example.com (no path).");
-        }
-        jdbc.update("INSERT INTO common.channel_setting (name, value, updated_by, updated_at) VALUES ('public_url', ?, ?, now()) "
-                + "ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = EXCLUDED.updated_at",
-                origin, caller.id());
-        jdbc.update("INSERT INTO settings_audit (area, action, fields, outcome, changed_by) VALUES (?, 'saved', '{public_url}', 'ok', ?)",
-                "channel.public_url", caller.id());
-        return origin;
     }
 
     public AppView view(UserRef caller) {
@@ -141,8 +122,9 @@ public class WhatsAppAppSettingsService {
         return toView(settings.appState());
     }
 
+    /** Writes to the current tenant's own channel_secret table (its schema is the connection's search_path), never another tenant's */
     private void store(String name, String value, UserRef caller) {
-        jdbc.update("INSERT INTO common.channel_secret (provider, name, value_enc, updated_by, updated_at) "
+        jdbc.update("INSERT INTO channel_secret (provider, name, value_enc, updated_by, updated_at) "
                         + "VALUES (?, ?, ?, ?, now()) "
                         + "ON CONFLICT (provider, name) DO UPDATE SET value_enc = EXCLUDED.value_enc, "
                         + "updated_by = EXCLUDED.updated_by, updated_at = now()",

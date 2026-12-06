@@ -2,6 +2,8 @@ package com.kvs.crm.exotel;
 
 import com.kvs.core.tenancy.TenantContext;
 import com.kvs.crm.channel.service.ContactMessenger;
+import com.kvs.crm.channel.service.TemplateBindings;
+import com.kvs.crm.channel.service.TemplateBindings.Purpose;
 import com.kvs.crm.notification.service.LiveEvent;
 import com.kvs.crm.routing.service.RoutingEngine;
 import com.kvs.crm.sales.service.LeadService;
@@ -25,20 +27,21 @@ import java.util.UUID;
 public class ExotelPassthruService {
 
     public static final Duration CALLBACK_WITHIN = Duration.ofMinutes(15);
-    static final String TEMPLATE = "missed_call_callback";
 
     private final JdbcTemplate jdbc;
     private final LeadService leads;
     private final RoutingEngine routing;
     private final ContactMessenger messenger;
+    private final TemplateBindings bindings;
     private final ApplicationEventPublisher events;
 
     public ExotelPassthruService(JdbcTemplate jdbc, LeadService leads, RoutingEngine routing,
-                                 ContactMessenger messenger, ApplicationEventPublisher events) {
+                                 ContactMessenger messenger, TemplateBindings bindings, ApplicationEventPublisher events) {
         this.jdbc = jdbc;
         this.leads = leads;
         this.routing = routing;
         this.messenger = messenger;
+        this.bindings = bindings;
         this.events = events;
     }
 
@@ -106,9 +109,11 @@ public class ExotelPassthruService {
         String firstName = jdbc.queryForObject(
                 "SELECT coalesce(nullif(split_part(name, ' ', 1), ''), 'there') FROM contacts WHERE id = ?", String.class, contactId);
         try {
-            String metaId = messenger.sendTemplate(contactId, TEMPLATE, List.of(firstName));
+            // The tenant's own missed-call template (Settings -> Templates), else missed_call_callback
+            String template = bindings.name(Purpose.MISSED_CALL_CALLBACK);
+            String metaId = messenger.sendTemplate(contactId, template, List.of(firstName));
             if (conversationId != null) {
-                messenger.recordBotMessage(conversationId, "template", TEMPLATE, metaId, now);
+                messenger.recordBotMessage(conversationId, "template", template, metaId, now);
             }
         } catch (RuntimeException e) {
             // The callback task still exists for the rep. Operations sees the failure on the alert list.

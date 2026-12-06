@@ -1,5 +1,6 @@
 package com.kvs.crm.routing.service;
 
+import com.kvs.core.tenancy.TenantContext;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
@@ -24,12 +25,13 @@ public class TeamBoard {
         this.jdbc = jdbc;
     }
 
-    /** Everyone a lead can be assigned to: the reps on the board, then the active managers, who have no capacity */
+    /** Everyone a lead can be assigned to: the reps on the board, then the tenant's active managers, who have no capacity */
     public List<Map<String, Object>> assignees(Instant now) {
         List<Map<String, Object>> list = new ArrayList<>(board(now));
+        // common.users holds every tenant's users, so the tenant filter is needed here
         for (Map<String, Object> m : jdbc.queryForList(
                 "SELECT u.id, u.name, (SELECT count(*) FROM deals d WHERE d.assigned_to = u.id AND d.status = 'open') AS active_leads "
-                        + "FROM common.users u WHERE u.role = 'MANAGER' AND u.active ORDER BY u.name")) {
+                        + "FROM common.users u WHERE u.role = 'MANAGER' AND u.active AND u.tenant_id = ? ORDER BY u.name", tenant())) {
             Map<String, Object> row = new java.util.LinkedHashMap<>();
             row.put("userId", m.get("id"));
             row.put("name", m.get("name"));
@@ -57,8 +59,8 @@ public class TeamBoard {
                         + "(SELECT count(*) FROM assignment a WHERE a.to_user_id = u.id AND a.reason <> 'STICKY' AND a.created_at > ?) AS new_last_hour, "
                         + "(SELECT min(d.created_at) FROM deals d WHERE d.assigned_to = u.id AND d.status = 'open' AND d.first_response_at IS NULL) AS oldest_unanswered "
                         + "FROM common.users u JOIN rep_profile p ON p.user_id = u.id "
-                        + "WHERE u.role = 'REP' AND u.active ORDER BY u.name",
-                Timestamp.from(now.minus(Duration.ofHours(1))));
+                        + "WHERE u.role = 'REP' AND u.active AND u.tenant_id = ? ORDER BY u.name",
+                Timestamp.from(now.minus(Duration.ofHours(1))), tenant());
 
         // Which branches each rep works at, for the team board's chips and the rep editor
         Map<UUID, List<Map<String, Object>>> branchesByUser = new java.util.HashMap<>();
@@ -90,5 +92,9 @@ public class TeamBoard {
             board.add(m);
         }
         return board;
+    }
+
+    private static String tenant() {
+        return TenantContext.current().orElseThrow(() -> new IllegalStateException("No tenant in context"));
     }
 }

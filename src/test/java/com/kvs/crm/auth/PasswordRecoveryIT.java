@@ -67,7 +67,7 @@ class PasswordRecoveryIT {
 
         String newUsers = "(SELECT id FROM common.users WHERE email LIKE 'new-recover-%@acme.example.test')";
         jdbc.update("DELETE FROM common.password_recovery WHERE user_id IN " + newUsers);
-        jdbc.update("DELETE FROM common.user_audit WHERE target_id IN " + newUsers + " OR actor_id IN " + newUsers);
+        jdbc.update("DELETE FROM acmedata.user_audit WHERE target_id IN " + newUsers + " OR actor_id IN " + newUsers);
         jdbc.update("DELETE FROM acmedata.user_branch WHERE user_id IN " + newUsers);
         jdbc.update("DELETE FROM acmedata.rep_profile WHERE user_id IN " + newUsers);
         jdbc.update("DELETE FROM common.users WHERE email LIKE 'new-recover-%@acme.example.test'");
