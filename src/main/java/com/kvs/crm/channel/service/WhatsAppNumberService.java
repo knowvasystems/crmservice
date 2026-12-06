@@ -130,6 +130,12 @@ public class WhatsAppNumberService {
         if (owner != null && !owner.equals(tenant)) {
             throw ApiException.conflict("number_owned_elsewhere", "This number is already connected to another account.");
         }
+        // One WhatsApp Business Account belongs to one tenant: Meta's template status webhook names only the account
+        Integer wabaElsewhere = jdbc.queryForObject("SELECT count(*) FROM common.channel_number WHERE provider = ? AND waba_id = ? AND tenant_id <> ?",
+                Integer.class, PROVIDER, waba, tenant);
+        if (wabaElsewhere != null && wabaElsewhere > 0) {
+            throw ApiException.conflict("waba_owned_elsewhere", "This WhatsApp Business Account is already connected to another account.");
+        }
 
         Optional<Row> existing = find(pnid);
         if (existing.isEmpty() && countNumbers() >= LIMIT) {
@@ -192,10 +198,10 @@ public class WhatsAppNumberService {
         final String newLabel = label != null ? label : existing.map(Row::label).orElse(null);
         final boolean makeDefault = existing.map(Row::isDefault).orElse(countDefaults() == 0);
         tx.executeWithoutResult(status -> {
-            jdbc.update("INSERT INTO common.channel_number (provider, external_id, tenant_id, label) VALUES (?, ?, ?, ?) "
-                    + "ON CONFLICT (provider, external_id) DO UPDATE SET label = EXCLUDED.label", PROVIDER, pnid, tenant, info.verifiedName());
-            // The WABA belongs to this tenant, so a template status webhook for it can be routed before the first sync
-            jdbc.update("INSERT INTO common.waba_tenant (waba_id, tenant_id) VALUES (?, ?) ON CONFLICT (waba_id) DO NOTHING", waba, tenant);
+            // The number carries its WABA, so a template status webhook (which names only the WABA) can be routed to this tenant
+            jdbc.update("INSERT INTO common.channel_number (provider, external_id, tenant_id, label, waba_id) VALUES (?, ?, ?, ?, ?) "
+                    + "ON CONFLICT (provider, external_id) DO UPDATE SET label = EXCLUDED.label, waba_id = EXCLUDED.waba_id",
+                    PROVIDER, pnid, tenant, info.verifiedName(), waba);
             jdbc.update("INSERT INTO whatsapp_config (phone_number_id, label, is_default, waba_id, access_token_enc, display_phone, "
                             + "verified_name, registered_at, subscribed_apps_at, last_check_at, last_check_ok, last_error, updated_by, updated_at) "
                             + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CAST(? AS jsonb), ?, ?) "

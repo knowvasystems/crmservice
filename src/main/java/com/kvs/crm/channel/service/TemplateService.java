@@ -328,8 +328,10 @@ public class TemplateService {
             if (token.isBlank()) {
                 continue;
             }
-            jdbc.update("INSERT INTO common.waba_tenant (waba_id, tenant_id) VALUES (?, ?) ON CONFLICT (waba_id) DO NOTHING",
-                    sender.wabaId(), tenant());
+            // Heals a number saved before the account was kept on common.channel_number
+            jdbc.update("UPDATE common.channel_number SET waba_id = ? WHERE provider = 'WHATSAPP' AND tenant_id = ? "
+                    + "AND (waba_id IS NULL OR waba_id <> ?) AND external_id IN (SELECT phone_number_id FROM whatsapp_config WHERE waba_id = ?)",
+                    sender.wabaId(), tenant(), sender.wabaId(), sender.wabaId());
             Set<String> metaIds = new HashSet<>();
             for (JsonNode t : graph.templates("template_sync", token, sender.wabaId())) {
                 upsertFromMeta(sender.wabaId(), t);
@@ -366,7 +368,8 @@ public class TemplateService {
 
     /** The tenant that owns a WhatsApp Business Account, for routing a status webhook. Common schema: no tenant needed. */
     public Optional<String> tenantForWaba(String wabaId) {
-        List<String> rows = jdbc.queryForList("SELECT tenant_id FROM common.waba_tenant WHERE waba_id = ?", String.class, wabaId);
+        List<String> rows = jdbc.queryForList(
+                "SELECT DISTINCT tenant_id FROM common.channel_number WHERE provider = 'WHATSAPP' AND waba_id = ?", String.class, wabaId);
         return rows.isEmpty() ? Optional.empty() : Optional.of(rows.get(0));
     }
 

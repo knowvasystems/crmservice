@@ -10,6 +10,7 @@ import com.kvs.crm.auth.service.UserDirectory.UserRef;
 import com.kvs.crm.channel.service.ChannelSettings;
 import com.kvs.crm.channel.service.MetaCallException;
 import com.kvs.crm.channel.service.SettingsRateLimiter;
+import com.kvs.crm.channel.service.TemplateService;
 import com.kvs.crm.channel.service.WhatsAppAppSettingsService;
 import com.kvs.crm.channel.service.WhatsAppAppSettingsService.SaveRequest;
 import com.kvs.crm.channel.service.WhatsAppNumberService;
@@ -70,6 +71,7 @@ class WhatsAppNumberIT {
 
     @Autowired TestRestTemplate rest;
     @Autowired WhatsAppNumberService numbers;
+    @Autowired TemplateService templates;
     @Autowired WhatsAppAppSettingsService appSettings;
     @Autowired ChannelSettings settings;
     @Autowired SettingsRateLimiter limiter;
@@ -194,6 +196,32 @@ class WhatsAppNumberIT {
         ApiException ex = catchThrowableOfType(() -> inTenant(() -> numbers.save(admin, request(PNID, PIN))), ApiException.class);
 
         assertThat(ex.code()).isEqualTo("number_owned_elsewhere");
+        assertThat(count("SELECT count(*) FROM acmedata.whatsapp_config")).isZero();
+    }
+
+    @Test
+    void theNumberCarriesItsAccountSoATemplateWebhookFindsTheTenant() {
+        inTenant(() -> numbers.save(admin, request(PNID, PIN)));
+
+        assertThat(jdbc.queryForObject("SELECT waba_id FROM common.channel_number WHERE provider = 'WHATSAPP' AND external_id = ?", String.class, PNID))
+                .isEqualTo(WABA);
+        assertThat(templates.tenantForWaba(WABA)).contains(TENANT);
+        assertThat(templates.tenantForWaba("299999999999999")).isEmpty();
+
+        inTenant(() -> {
+            numbers.reset(admin);
+            return null;
+        });
+        assertThat(templates.tenantForWaba(WABA)).as("removing the number removes the route").isEmpty();
+    }
+
+    @Test
+    void anAccountOfAnotherTenantIsRefused() {
+        jdbc.update("INSERT INTO common.channel_number (provider, external_id, tenant_id, waba_id) VALUES ('WHATSAPP', ?, 'someone-else', ?)", OTHER_PNID, WABA);
+
+        ApiException ex = catchThrowableOfType(() -> inTenant(() -> numbers.save(admin, request(PNID, PIN))), ApiException.class);
+
+        assertThat(ex.code()).isEqualTo("waba_owned_elsewhere");
         assertThat(count("SELECT count(*) FROM acmedata.whatsapp_config")).isZero();
     }
 
