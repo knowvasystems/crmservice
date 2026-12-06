@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.kvs.core.tenancy.TenantContext;
+import com.kvs.crm.automation.service.BotSettingsService.Texts;
 import com.kvs.crm.auth.service.LeadAccess;
 import com.kvs.crm.auth.service.UserDirectory.UserRef;
 import com.kvs.crm.web.ApiException;
@@ -29,6 +30,12 @@ public class FlowSettingsService {
 
     public static final String LEAD_INTAKE = "Lead intake";
     static final String DOCTOR_QUESTION_HI = "आप किस डॉक्टर से मिलना चाहेंगे?";
+    static final String LANGUAGE_QUESTION_HI = "नमस्ते! आप किस भाषा में बात करना चाहेंगे?";
+    static final String LABEL_ENGLISH_HI = "अंग्रेज़ी";
+    static final String LABEL_HINDI_HI = "हिंदी";
+    static final String LABEL_OTHER_HI = "अन्य";
+    static final String PRODUCT_QUESTION_HI = "आप किस उत्पाद में रुचि रखते हैं?";
+    static final String BRANCH_QUESTION_HI = "आप किस शाखा में आना चाहेंगे?";
 
     public record EngineBody(String engine) {
     }
@@ -53,8 +60,9 @@ public class FlowSettingsService {
         return !rows.isEmpty() && "FLOW".equals(rows.get(0));
     }
 
+    /** Managers can read which engine is on (the Flows page shows it read-only); only admins change it. */
     public Map<String, Object> engine(UserRef caller) {
-        access.requireAdmin(caller);
+        access.requireManager(caller);
         return describe();
     }
 
@@ -109,19 +117,19 @@ public class FlowSettingsService {
         nodes.put("start", node("start").put("next", "ask_language"));
 
         ObjectNode language = node("send_buttons").put("save_to", "contact.language");
-        language.set("text", en(texts.languageQuestion()));
+        language.set("text", withHindi(texts.languageQuestion(), Texts.DEFAULTS.languageQuestion(), LANGUAGE_QUESTION_HI));
         ArrayNode buttons = language.putArray("buttons");
         buttons.add(json.createObjectNode().put("reply_id", "lang:en").put("value", "en").put("next", "ask_product")
-                .set("title", en(texts.labelEnglish())));
+                .set("title", withHindi(texts.labelEnglish(), Texts.DEFAULTS.labelEnglish(), LABEL_ENGLISH_HI)));
         buttons.add(json.createObjectNode().put("reply_id", "lang:hi").put("value", "hi").put("next", "ask_product")
-                .set("title", en(texts.labelHindi())));
+                .set("title", withHindi(texts.labelHindi(), Texts.DEFAULTS.labelHindi(), LABEL_HINDI_HI)));
         buttons.add(json.createObjectNode().put("reply_id", "lang:other").put("value", "other").put("next", "ask_product")
-                .set("title", en(texts.labelOther())));
+                .set("title", withHindi(texts.labelOther(), Texts.DEFAULTS.labelOther(), LABEL_OTHER_HI)));
         nodes.put("ask_language", language);
 
         ObjectNode product = node("send_list").put("source", "products").put("save_to", "lead.product")
                 .put("next", "ask_doctor").put("empty_next", "ask_branch");
-        product.set("text", en(texts.productQuestion()));
+        product.set("text", withHindi(texts.productQuestion(), Texts.DEFAULTS.productQuestion(), PRODUCT_QUESTION_HI));
         product.set("button_label", both("Choose", "चुनें"));
         nodes.put("ask_product", product);
 
@@ -135,7 +143,7 @@ public class FlowSettingsService {
         // Asked only with 2 or more active branches
         ObjectNode branch = node("send_list").put("source", "branches").put("save_to", "lead.branch").put("when_one", "skip")
                 .put("next", "route").put("empty_next", "route");
-        branch.set("text", en(texts.branchQuestion()));
+        branch.set("text", withHindi(texts.branchQuestion(), Texts.DEFAULT_BRANCH_QUESTION, BRANCH_QUESTION_HI));
         branch.set("button_label", both("Choose", "चुनें"));
         nodes.put("ask_branch", branch);
 
@@ -162,6 +170,14 @@ public class FlowSettingsService {
 
     private ObjectNode both(String en, String hi) {
         return json.createObjectNode().put("en", en).put("hi", hi);
+    }
+
+    /**
+     * English from the admin's text, with the Hindi default only while the admin has kept the built-in English. A
+     * changed English text has no Hindi until someone writes one, so the checks panel warns about it.
+     */
+    private ObjectNode withHindi(String en, String defaultEn, String defaultHi) {
+        return en.equals(defaultEn) ? both(en, defaultHi) : en(en);
     }
 
     private static String tenant() {
