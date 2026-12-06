@@ -332,7 +332,7 @@ class TwoTenantIsolationIT {
         // A has bound a booking template, B has not: B keeps the default and does not inherit A's name
         TenantContext.runAs(TENANT_A, () -> templateBindings.save(adminA, "BOOKING_CONFIRMATION", "clinic_a_booked"));
         assertThat(TenantContext.callAs(TENANT_A, () -> templateBindings.name(Purpose.BOOKING_CONFIRMATION))).isEqualTo("clinic_a_booked");
-        assertThat(TenantContext.callAs(TENANT_B, () -> templateBindings.name(Purpose.BOOKING_CONFIRMATION))).isEqualTo("appointment_confirmed");
+        assertThat(TenantContext.callAs(TENANT_B, () -> templateBindings.name(Purpose.BOOKING_CONFIRMATION))).isEqualTo("rn_appointment_confirmed");
 
         // B binds its own names, for the same message and for the recovery code
         TenantContext.runAs(TENANT_B, () -> templateBindings.save(adminB, "BOOKING_CONFIRMATION", "clinic_b_booked"));
