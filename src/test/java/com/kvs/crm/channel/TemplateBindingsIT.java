@@ -163,8 +163,10 @@ class TemplateBindingsIT {
                 + "VALUES (?, 'waba-binding-test', 'meta-binding-test-en', 'binding_test_reminder', 'en', 'UTILITY', 'Hello', 'APPROVED')", TENANT);
         assertThat(row(inTenant(() -> bindings.list(manager)), Purpose.BOOKING_REMINDER).status()).isEqualTo("APPROVED");
 
-        // The password recovery code is an authentication template, which the list does not hold: no status to give
-        assertThat(row(inTenant(() -> bindings.list(manager)), Purpose.PASSWORD_RECOVERY).status()).isNull();
+        // The password recovery code is an authentication template, but the synced list holds it like any other
+        jdbc.update("INSERT INTO acmedata.whatsapp_template (tenant_id, waba_id, meta_id, name, language, category, body, status) "
+                + "VALUES (?, 'waba-binding-test', 'meta-binding-test-auth', 'verify_password_recovery', 'en', 'UTILITY', '{{1}} is your code', 'APPROVED')", TENANT);
+        assertThat(row(inTenant(() -> bindings.list(manager)), Purpose.PASSWORD_RECOVERY).status()).isEqualTo("APPROVED");
     }
 
     private HttpEntity<String> request(String email, String json) {

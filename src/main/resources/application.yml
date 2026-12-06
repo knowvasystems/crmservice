@@ -98,7 +98,7 @@ crm:
     horizon-days: 14
     # WhatsApp template names for each booking message; each must be approved and have its variables set in the app
     templates:
-      confirmation: rn_appointment_confirmed
-      rescheduled: rn_appointment_rescheduled
+      confirmation: appointment_confirmed
+      rescheduled: appointment_rescheduled
       reminder: appointment_reminder
       cancelled: appointment_cancelled

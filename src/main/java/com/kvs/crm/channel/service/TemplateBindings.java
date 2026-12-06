@@ -25,7 +25,6 @@ public class TemplateBindings {
     /** The system messages that name a template. The enum name is what the table and the API call it. */
     public enum Purpose {
         BOOKING_CONFIRMATION, BOOKING_RESCHEDULED, BOOKING_REMINDER, BOOKING_CANCELLED,
-        /** An authentication template: Meta keeps it apart from the others, so the app's template list does not have it */
         PASSWORD_RECOVERY,
         /** The older Hindi call-consent template (हाँ / नहीं), used when no call-permission template is approved */
         CALL_CONSENT_HI,
@@ -34,8 +33,7 @@ public class TemplateBindings {
 
     /**
      * One row of the Settings card. status says what the tenant's own template list knows about the bound name: APPROVED, a
-     * Meta review state, NOT_FOUND (no template of that name, press Sync with Meta), or null for the one kind the list
-     * does not hold (an authentication template), which only WhatsApp Manager can confirm.
+     * Meta review state, or NOT_FOUND (no template of that name, press Sync with Meta).
      */
     public record Binding(String purpose, String defaultName, String name, boolean custom, String status) {
     }
@@ -76,7 +74,7 @@ public class TemplateBindings {
         List<Binding> out = new ArrayList<>();
         for (Purpose purpose : Purpose.values()) {
             String name = name(purpose);
-            out.add(new Binding(purpose.name(), defaults.get(purpose), name, !name.equals(defaults.get(purpose)), status(purpose, name)));
+            out.add(new Binding(purpose.name(), defaults.get(purpose), name, !name.equals(defaults.get(purpose)), status(name)));
         }
         return out;
     }
@@ -105,7 +103,7 @@ public class TemplateBindings {
         jdbc.update("INSERT INTO settings_audit (area, action, fields, outcome, changed_by) VALUES (?, ?, ?::text[], 'ok', ?)",
                 AREA, reset ? "reset" : "saved", "{" + purpose.name() + "}", caller.id());
         String now = name(purpose);
-        return new Binding(purpose.name(), defaults.get(purpose), now, !now.equals(defaults.get(purpose)), status(purpose, now));
+        return new Binding(purpose.name(), defaults.get(purpose), now, !now.equals(defaults.get(purpose)), status(now));
     }
 
     private static Purpose parse(String purposeName) {
@@ -116,10 +114,7 @@ public class TemplateBindings {
         }
     }
 
-    private String status(Purpose purpose, String name) {
-        if (purpose == Purpose.PASSWORD_RECOVERY) {
-            return null;
-        }
+    private String status(String name) {
         List<String> states = jdbc.queryForList("SELECT status FROM whatsapp_template WHERE name = ?", String.class, name);
         if (states.isEmpty()) {
             return "NOT_FOUND";
