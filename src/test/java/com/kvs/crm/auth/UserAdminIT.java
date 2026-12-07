@@ -14,6 +14,9 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.test.context.ActiveProfiles;
 
+import java.sql.Timestamp;
+import java.time.Clock;
+import java.time.Duration;
 import java.util.List;
 import java.util.UUID;
 
@@ -38,6 +41,7 @@ class UserAdminIT {
     @Autowired UserAdminService users;
     @Autowired AuthService auth;
     @Autowired JdbcTemplate jdbc;
+    @Autowired Clock clock;
 
     @BeforeEach
     void removeEarlierTestUsers() {
@@ -149,7 +153,8 @@ class UserAdminIT {
     @Test
     void anExpiredTemporaryPasswordIsRefused() {
         NewUser added = addUser(MANAGER_USER, "new-expired@acme.example.test", "REP", null);
-        jdbc.update("UPDATE common.users SET temp_password_expires_at = now() - interval '1 hour' WHERE id = ?", added.userId());
+        jdbc.update("UPDATE common.users SET temp_password_expires_at = ? WHERE id = ?",
+                Timestamp.from(clock.instant().minus(Duration.ofHours(1))), added.userId());
 
         assertThatThrownBy(() -> auth.login("new-expired@acme.example.test", added.temporaryPassword()))
                 .isInstanceOf(ApiException.class).extracting("code").isEqualTo("temporary_password_expired");

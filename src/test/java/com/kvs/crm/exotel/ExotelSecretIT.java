@@ -27,6 +27,7 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.ActiveProfiles;
 
+import java.sql.Timestamp;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.UUID;
@@ -167,7 +168,8 @@ class ExotelSecretIT {
         assertThat(inTenant(() -> exotel.view(admin)).previousSecretValidUntil()).isNotNull();
 
         // The grace period is over: the old secret is refused, the new one still works
-        jdbc.update("UPDATE acmedata.channel_secret SET previous_until = now() - interval '1 minute' WHERE provider = 'EXOTEL' AND name = 'url_secret'");
+        jdbc.update("UPDATE acmedata.channel_secret SET previous_until = ? WHERE provider = 'EXOTEL' AND name = 'url_secret'",
+                Timestamp.from(clock.instant().minus(Duration.ofMinutes(1))));
         settings.invalidate();
         assertThat(guard.allowed(TENANT, before)).isFalse();
         assertThat(guard.allowed(TENANT, current)).isTrue();
