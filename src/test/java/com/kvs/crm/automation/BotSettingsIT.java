@@ -54,6 +54,17 @@ class BotSettingsIT {
     }
 
     @Test
+    void theAfterHoursReplyIsSavedAndABlankOneGoesBackToTheBuiltIn() {
+        Texts saved = new Texts("Hi!", "English", "Hindi", "Other", "Which product?", "Which branch?", "We are closed. Open {hours}, back {opening}.");
+        asTenant(() -> settings.saveTexts(ADMIN, saved));
+        assertThat(asTenant(() -> settings.texts(ADMIN)).afterHoursText()).isEqualTo("We are closed. Open {hours}, back {opening}.");
+
+        // Blank is not saved as blank: the built-in reply is used again
+        asTenant(() -> settings.saveTexts(ADMIN, new Texts("Hi!", "English", "Hindi", "Other", "Which product?", "Which branch?", " ")));
+        assertThat(asTenant(() -> settings.texts(ADMIN)).afterHoursText()).isEqualTo(Texts.DEFAULT_AFTER_HOURS);
+    }
+
+    @Test
     void repsCannotReadOrChangeTheTexts() {
         assertThatThrownBy(() -> asTenant(() -> settings.texts(REP)))
                 .isInstanceOf(ApiException.class).extracting("code").isEqualTo("admins_only");

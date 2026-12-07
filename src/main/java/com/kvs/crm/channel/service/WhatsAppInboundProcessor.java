@@ -10,6 +10,7 @@ import com.kvs.crm.inbox.repo.ConversationRepository;
 import com.kvs.crm.inbox.repo.MessageRepository;
 import com.kvs.crm.inbox.service.ConversationService;
 import com.kvs.crm.automation.service.BotService;
+import com.kvs.crm.automation.service.BotSettingsService;
 import com.kvs.crm.notification.service.LiveEvent;
 import org.springframework.context.ApplicationEventPublisher;
 import com.kvs.crm.routing.service.BusinessHours;
@@ -59,11 +60,13 @@ public class WhatsAppInboundProcessor {
     private final ContactMessenger messenger;
     private final ApplicationEventPublisher events;
     private final LeadBranch leadBranch;
+    private final BotSettingsService settings;
 
     public WhatsAppInboundProcessor(LeadBranch leadBranch, JdbcTemplate jdbc, ContactService contacts, ConversationService conversations,
                                     ConversationRepository conversationRepository, MessageRepository messages, LeadService leads,
                                     RoutingEngine routing, Clock clock, BotService bot, BusinessHours hours,
-                                    ContactMessenger messenger, ApplicationEventPublisher events) {
+                                    ContactMessenger messenger, ApplicationEventPublisher events, BotSettingsService settings) {
+        this.settings = settings;
         this.leadBranch = leadBranch;
         this.jdbc = jdbc;
         this.contacts = contacts;
@@ -173,7 +176,7 @@ public class WhatsAppInboundProcessor {
      */
     private void afterHoursReply(UUID contactId, UUID conversationId, Instant now) {
         try {
-            String body = afterHoursText(hours.week(), now);
+            String body = afterHoursText(settings.current().afterHoursText(), hours.week(), now);
             String metaId = messenger.sendText(contactId, body);
             messenger.recordBotMessage(conversationId, "text", body, metaId, now);
         } catch (RuntimeException e) {
@@ -181,11 +184,19 @@ public class WhatsAppInboundProcessor {
         }
     }
 
-    /** The after-hours reply: the tenant's hours in words, and the next opening after now. */
+    /** The after-hours reply with the built-in text: the tenant's hours in words, and the next opening after now. */
     static String afterHoursText(BusinessHours.Week week, Instant now) {
+        return afterHoursText(BotSettingsService.Texts.DEFAULT_AFTER_HOURS, week, now);
+    }
+
+    /**
+     * The after-hours reply from the admin's text: {hours} becomes the tenant's hours in words and {opening} the next opening
+     * after now. Any other text is sent as it is.
+     */
+    static String afterHoursText(String template, BusinessHours.Week week, Instant now) {
         String opening = DateTimeFormatter.ofPattern("EEE d MMM, h:mm a", Locale.ENGLISH)
                 .format(week.nextOpening(now).atZone(BusinessHours.ZONE));
-        return "Thanks for your message! We are open " + week.describe() + ". We will reply from " + opening + ".";
+        return template.replace("{hours}", week.describe()).replace("{opening}", opening);
     }
 
     /** Moves a message status forward only, because Meta can deliver status updates out of order. */

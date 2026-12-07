@@ -36,15 +36,18 @@ class FlowLogicTest {
     }
 
     @Test
-    void aHindiCustomerReadsHindiWhenItIsThere() throws Exception {
-        var both = json.readTree("{\"en\":\"Which product?\",\"hi\":\"कौन सा प्रोडक्ट?\"}");
-        var englishOnly = json.readTree("{\"en\":\"Which product?\"}");
+    void aTextIsOneTextForEveryCustomer() throws Exception {
+        assertThat(FlowLogic.text(json.readTree("\"Which product?\""))).isEqualTo("Which product?");
+    }
 
-        assertThat(FlowLogic.text(both, "hi")).isEqualTo("कौन सा प्रोडक्ट?");
-        assertThat(FlowLogic.text(both, "en")).isEqualTo("Which product?");
-        assertThat(FlowLogic.text(both, null)).isEqualTo("Which product?");
-        assertThat(FlowLogic.text(englishOnly, "hi")).isEqualTo("Which product?");
-        assertThat(FlowLogic.text(json.readTree("\"plain\""), "hi")).isEqualTo("plain");
+    @Test
+    void aFlowSavedWithEnglishAndHindiSendsTheEnglish() throws Exception {
+        var both = json.readTree("{\"en\":\"Which product?\",\"hi\":\"कौन सा प्रोडक्ट?\"}");
+        var hindiOnly = json.readTree("{\"en\":\"\",\"hi\":\"कौन सा प्रोडक्ट?\"}");
+
+        assertThat(FlowLogic.text(both)).isEqualTo("Which product?");
+        assertThat(FlowLogic.text(hindiOnly)).isEqualTo("कौन सा प्रोडक्ट?");
+        assertThat(FlowLogic.text(null)).isEmpty();
     }
 
     @Test

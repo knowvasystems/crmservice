@@ -89,7 +89,7 @@ class FlowEngineIT {
                 + "{\"reply_id\":\"no\",\"title\":\"No\",\"value\":\"en\",\"next\":\"is_hindi\"}]}");
         node(flow, "is_hindi", "condition", "{\"subject\":\"contact.language\",\"operator\":\"equals\",\"value\":\"hi\","
                 + "\"true_next\":\"thanks\",\"false_next\":\"set_product\"}");
-        node(flow, "thanks", "send_message", "{\"text\":{\"en\":\"Thanks\",\"hi\":\"धन्यवाद {{contact.firstName}}\"},\"next\":\"done\"}");
+        node(flow, "thanks", "send_message", "{\"text\":\"धन्यवाद {{contact.firstName}}\",\"next\":\"done\"}");
         node(flow, "done", "end", "{}");
         node(flow, "set_product", "set_field", "{\"field\":\"lead.product\",\"value\":\"product-a\",\"next\":\"to_rep\"}");
         node(flow, "to_rep", "route", "{}");

@@ -33,4 +33,12 @@ class AfterHoursTextTest {
         assertThat(WhatsAppInboundProcessor.afterHoursText(new Week(days), Instant.parse("2026-12-11T14:30:00Z"))).isEqualTo(
                 "Thanks for your message! We are open Mon to Fri, 9:00 AM to 5:30 PM IST. We will reply from Mon 14 Dec, 9:00 AM.");
     }
+
+    @Test
+    void theAdminsTextFillsInTheHoursAndTheOpening() {
+        assertThat(WhatsAppInboundProcessor.afterHoursText("Closed now. {hours}. Back {opening}!", Week.defaults(), MONDAY_21_IST))
+                .isEqualTo("Closed now. Mon to Sat, 10:00 AM to 7:00 PM IST. Back Tue 8 Dec, 10:00 AM!");
+        assertThat(WhatsAppInboundProcessor.afterHoursText("No placeholders here", Week.defaults(), MONDAY_21_IST))
+                .isEqualTo("No placeholders here");
+    }
 }

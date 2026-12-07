@@ -22,6 +22,7 @@ import static com.kvs.crm.routing.RoutingFixtures.*;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -47,6 +48,8 @@ class BotIT {
     void setUp() {
         cleanLeads(jdbc);
         jdbc.update("DELETE FROM " + SCHEMA + ".bot_session");
+        // The built-in questions, unless a test saves its own
+        jdbc.update("DELETE FROM " + SCHEMA + ".bot_settings");
         // The bot answers unless a subclass turns flows on (FlowBotIT); no flows are left from other tests
         jdbc.update("DELETE FROM " + SCHEMA + ".flow_settings");
         jdbc.update("DELETE FROM " + SCHEMA + ".flow");
@@ -65,6 +68,11 @@ class BotIT {
         jdbc.update("UPDATE " + SCHEMA + ".deals SET conversation_id = ? WHERE id = ?", conversation, deal);
         when(whatsapp.sendButtons(anyString(), anyString(), anyString(), anyList())).thenReturn("wamid.BTN1");
         when(whatsapp.sendList(anyString(), anyString(), anyString(), anyString(), anyList())).thenReturn("wamid.LST1");
+    }
+
+    /** False here: the bot answers. FlowBotIT turns the flows on. */
+    protected boolean flowsOn() {
+        return false;
     }
 
     /** Where the customer is: ASK_LANGUAGE, ASK_PRODUCT, ASK_DOCTOR, ASK_BRANCH or DONE */
@@ -116,6 +124,42 @@ class BotIT {
     }
 
     @Test
+    void aHindiCustomerIsAskedInHindiWhileTheBuiltInTextsAreKept() {
+        // The bot keeps its Hindi wording (plan 19); a flow sends one text to everyone (plan 16)
+        org.junit.jupiter.api.Assumptions.assumeFalse(flowsOn());
+        TenantContext.runAs(TENANT, () -> bot.start(contact, deal, conversation, NOW));
+
+        TenantContext.runAs(TENANT, () -> bot.onCustomerReply(contact, "lang:hi", NOW));
+
+        verify(whatsapp).sendList(anyString(), anyString(), eq("आप किस उत्पाद में रुचि रखते हैं?"), eq("चुनें"), anyList());
+    }
+
+    @Test
+    void anEnglishCustomerIsAskedInEnglish() {
+        TenantContext.runAs(TENANT, () -> bot.start(contact, deal, conversation, NOW));
+
+        TenantContext.runAs(TENANT, () -> bot.onCustomerReply(contact, "lang:en", NOW));
+
+        verify(whatsapp).sendList(anyString(), anyString(), eq("Which product are you interested in?"), eq("Choose"), anyList());
+    }
+
+    @Test
+    void aChangedQuestionIsSentAsTypedEvenToAHindiCustomer() {
+        // The flow copies the texts when it is made (in FlowBotIT, before this test runs), so only the bot reads them now
+        org.junit.jupiter.api.Assumptions.assumeFalse(flowsOn());
+        jdbc.update("DELETE FROM " + SCHEMA + ".bot_settings");
+        jdbc.update("INSERT INTO " + SCHEMA + ".bot_settings (tenant_id, language_question, label_english, label_hindi, label_other, "
+                + "product_question, branch_question, updated_at, updated_by) VALUES (?, 'Hi!', 'English', 'Hindi', 'Other', "
+                + "'Pick one product', 'Which branch?', ?, (SELECT id FROM common.users WHERE email = 'admin@test'))",
+                TENANT, Timestamp.from(NOW));
+        TenantContext.runAs(TENANT, () -> bot.start(contact, deal, conversation, NOW));
+
+        TenantContext.runAs(TENANT, () -> bot.onCustomerReply(contact, "lang:hi", NOW));
+
+        verify(whatsapp).sendList(anyString(), anyString(), eq("Pick one product"), eq("चुनें"), anyList());
+    }
+
+    @Test
     void silentCustomerIsRoutedAfterTheAnswerWindow() {
         TenantContext.runAs(TENANT, () -> bot.start(contact, deal, conversation, NOW));
 
@@ -132,8 +176,16 @@ class BotIT {
     // ---- "Which doctor?" (after the product; the doctor's speciality is the product code) ----
 
     private UUID doctor(String name, String speciality) {
+        return doctorAt(name, speciality, MAIN_BRANCH);
+    }
+
+    private UUID doctorAt(String name, String speciality, UUID branch) {
         return jdbc.queryForObject("INSERT INTO " + SCHEMA + ".doctor (tenant_id, name, speciality, branch_id) VALUES (?, ?, ?, ?) RETURNING id",
-                UUID.class, TENANT, name, speciality, MAIN_BRANCH);
+                UUID.class, TENANT, name, speciality, branch);
+    }
+
+    private UUID doctorOfLead() {
+        return jdbc.queryForObject("SELECT doctor_id FROM " + SCHEMA + ".deals WHERE id = ?", UUID.class, deal);
     }
 
     /** Removes the doctors of one test speciality, and the links to them, after the test */
@@ -184,6 +236,26 @@ class BotIT {
             assertThat(step()).isEqualTo("DONE");
             assertThat(jdbc.queryForObject("SELECT doctor_id FROM " + SCHEMA + ".deals WHERE id = ?", UUID.class, deal)).isEqualTo(only);
             verify(whatsapp, times(1)).sendList(anyString(), anyString(), anyString(), anyString(), anyList());
+        } finally {
+            dropDoctors(speciality);
+        }
+    }
+
+    @Test
+    void aDoctorWhoseSpecialityIsTheProductNameIsOffered() {
+        // The product's code is made from its name ("Bot test care" -> bot-test-care), so the two match
+        String speciality = "Bot test care";
+        dropDoctors(speciality);
+        try {
+            when(whatsapp.sendList(anyString(), anyString(), anyString(), anyString(), anyList())).thenReturn("wamid.LST1", "wamid.LST2");
+            doctor("Dr Test Name One", speciality);
+            doctor("Dr Test Name Two", speciality);
+            TenantContext.runAs(TENANT, () -> bot.start(contact, deal, conversation, NOW));
+            TenantContext.runAs(TENANT, () -> bot.onCustomerReply(contact, "lang:en", NOW));
+
+            TenantContext.runAs(TENANT, () -> bot.onCustomerReply(contact, "prod:bot-test-care", NOW));
+
+            assertThat(step()).isEqualTo("ASK_DOCTOR");
         } finally {
             dropDoctors(speciality);
         }
@@ -262,6 +334,77 @@ class BotIT {
             // The bot's questions moved with the lead
             assertThat(jdbc.queryForObject("SELECT count(*) FROM " + SCHEMA + ".messages WHERE conversation_id = ?", Integer.class, earlier))
                     .isGreaterThanOrEqualTo(3);
+        });
+    }
+
+    @Test
+    void theBranchIsAskedBeforeTheDoctorAndOnlyItsDoctorsAreOffered() {
+        String speciality = "Bot branch care";
+        withSecondBranch(() -> {
+            UUID second = jdbc.queryForObject("SELECT id FROM " + SCHEMA + ".branch WHERE code = 'TEST-SECOND'", UUID.class);
+            try {
+                when(whatsapp.sendList(anyString(), anyString(), anyString(), anyString(), anyList())).thenReturn("wamid.LST1", "wamid.LST2");
+                doctor("Dr Test Main One", speciality);
+                doctor("Dr Test Main Two", speciality);
+                UUID there = doctorAt("Dr Test Second", speciality, second);
+                TenantContext.runAs(TENANT, () -> bot.start(contact, deal, conversation, NOW));
+                TenantContext.runAs(TENANT, () -> bot.onCustomerReply(contact, "lang:en", NOW));
+
+                TenantContext.runAs(TENANT, () -> bot.onCustomerReply(contact, "prod:bot-branch-care", NOW));
+                assertThat(step()).isEqualTo("ASK_BRANCH");
+
+                TenantContext.runAs(TENANT, () -> bot.onCustomerReply(contact, "branch:" + second, NOW));
+
+                // The second branch has one doctor of the product, so it is given without a question; Main's two are not offered
+                assertThat(step()).isEqualTo("DONE");
+                assertThat(doctorOfLead()).isEqualTo(there);
+                verify(whatsapp, times(2)).sendList(anyString(), anyString(), anyString(), anyString(), anyList());
+            } finally {
+                dropDoctors(speciality);
+            }
+        });
+    }
+
+    @Test
+    void aCraftedReplyNamingADoctorAtAnotherBranchIsNotSaved() {
+        String speciality = "Bot crafted care";
+        withSecondBranch(() -> {
+            UUID second = jdbc.queryForObject("SELECT id FROM " + SCHEMA + ".branch WHERE code = 'TEST-SECOND'", UUID.class);
+            try {
+                when(whatsapp.sendList(anyString(), anyString(), anyString(), anyString(), anyList()))
+                        .thenReturn("wamid.LST1", "wamid.LST2", "wamid.LST3");
+                UUID atMain = doctor("Dr Test Main", speciality);
+                doctorAt("Dr Test Second One", speciality, second);
+                doctorAt("Dr Test Second Two", speciality, second);
+                TenantContext.runAs(TENANT, () -> bot.start(contact, deal, conversation, NOW));
+                TenantContext.runAs(TENANT, () -> bot.onCustomerReply(contact, "lang:en", NOW));
+                TenantContext.runAs(TENANT, () -> bot.onCustomerReply(contact, "prod:bot-crafted-care", NOW));
+                TenantContext.runAs(TENANT, () -> bot.onCustomerReply(contact, "branch:" + second, NOW));
+                assertThat(step()).isEqualTo("ASK_DOCTOR");
+
+                TenantContext.runAs(TENANT, () -> bot.onCustomerReply(contact, "doc:" + atMain, NOW));
+
+                assertThat(step()).isEqualTo("DONE");
+                assertThat(doctorOfLead()).isNull();
+            } finally {
+                dropDoctors(speciality);
+            }
+        });
+    }
+
+    @Test
+    void aFailedListSendRoutesAtOnceInsteadOfAskingTheNextQuestion() {
+        withSecondBranch(() -> {
+            // The product list fails; the branch list would go out, but the lead is routed instead
+            when(whatsapp.sendList(anyString(), anyString(), anyString(), anyString(), anyList()))
+                    .thenThrow(new IllegalStateException("Meta is down")).thenReturn("wamid.LST2");
+            TenantContext.runAs(TENANT, () -> bot.start(contact, deal, conversation, NOW));
+
+            TenantContext.runAs(TENANT, () -> bot.onCustomerReply(contact, "lang:en", NOW));
+
+            assertThat(step()).isEqualTo("DONE");
+            verify(whatsapp, times(1)).sendList(anyString(), anyString(), anyString(), anyString(), anyList());
+            assertThat(owner()).isNotNull();
         });
     }
 

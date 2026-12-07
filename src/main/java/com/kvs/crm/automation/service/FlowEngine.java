@@ -202,7 +202,6 @@ public class FlowEngine {
      * routeOnFailure it also routes the lead (the start leaves that to its caller).
      */
     Outcome advance(Run run, Flow flow, Map<String, Node> nodes, String key, Instant now, boolean routeOnFailure) {
-        String language = contactLanguage(run.contactId());
         for (int step = 0; step < MAX_STEPS; step++) {
             Node node = key == null ? null : nodes.get(key);
             if (node == null) {
@@ -216,14 +215,14 @@ public class FlowEngine {
                 switch (node.type()) {
                     case "start" -> key = c.path("next").asText(null);
                     case "send_message" -> {
-                        String body = fill(FlowLogic.text(c.path("text"), language), run);
+                        String body = fill(FlowLogic.text(c.path("text")), run);
                         String metaId = messenger.sendText(run.contactId(), body);
                         record(run, "text", body, metaId, now);
                         event(run, "SENT", node.key(), Map.of());
                         key = c.path("next").asText(null);
                     }
                     case "send_buttons" -> {
-                        String body = fill(FlowLogic.text(c.path("text"), language), run);
+                        String body = fill(FlowLogic.text(c.path("text")), run);
                         List<Map<String, String>> buttons = options(node, run).stream()
                                 .map(o -> button(o.replyId(), FlowLogic.truncate(o.title(), BUTTON_TITLE_MAX))).toList();
                         String metaId = messenger.sendButtons(run.contactId(), body, buttons);
@@ -247,8 +246,8 @@ public class FlowEngine {
                             key = rows.get(0).next();
                             continue;
                         }
-                        String body = fill(FlowLogic.text(c.path("text"), language), run);
-                        String label = FlowLogic.text(c.path("button_label"), language);
+                        String body = fill(FlowLogic.text(c.path("text")), run);
+                        String label = FlowLogic.text(c.path("button_label"));
                         List<Map<String, String>> list = rows.stream()
                                 .map(o -> button(o.replyId(), FlowLogic.truncate(o.title(), ROW_TITLE_MAX))).toList();
                         String metaId = messenger.sendList(run.contactId(), body, label.isBlank() ? "Choose" : label, list);
@@ -327,10 +326,9 @@ public class FlowEngine {
     }
 
     private List<Option> staticOptions(JsonNode items, Run run, String defaultNext) {
-        String language = contactLanguage(run.contactId());
         List<Option> out = new ArrayList<>();
         for (JsonNode b : items) {
-            out.add(new Option(b.path("reply_id").asText(), FlowLogic.text(b.path("title"), language),
+            out.add(new Option(b.path("reply_id").asText(), FlowLogic.text(b.path("title")),
                     b.hasNonNull("value") ? b.path("value").asText() : null,
                     b.hasNonNull("next") ? b.path("next").asText() : defaultNext));
         }

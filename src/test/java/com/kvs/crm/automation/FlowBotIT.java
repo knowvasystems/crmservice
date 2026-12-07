@@ -31,6 +31,11 @@ class FlowBotIT extends BotIT {
         TenantContext.runAs(TENANT, () -> flowSettings.ensureLeadIntake(null, NOW));
     }
 
+    @Override
+    protected boolean flowsOn() {
+        return true;
+    }
+
     /** The bot's step names from the run: the waiting step's key in capitals, or DONE once the run has ended */
     @Override
     protected String step() {

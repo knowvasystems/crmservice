@@ -162,13 +162,13 @@ class FlowValidatorTest {
     }
 
     @Test
-    void aTextWithoutEnglishIsAnErrorAndWithoutHindiAWarning() {
+    void aTextWithoutEnglishIsAnErrorAndAPlainTextIsFine() {
         List<Node> nodes = validLeadFlow();
         nodes.set(1, node("ask", "send_message", "{\"text\":{\"en\":\"\"},\"next\":\"route\"}"));
         List<Issue> issues = validate("NEW_LEAD", "start", nodes);
         assertThat(errorCodes(issues)).contains("text_missing");
 
         nodes.set(1, node("ask", "send_message", "{\"text\":\"Hello\",\"next\":\"route\"}"));
-        assertThat(warningCodes(validate("NEW_LEAD", "start", nodes))).contains("hi_missing");
+        assertThat(errorCodes(validate("NEW_LEAD", "start", nodes))).doesNotContain("text_missing");
     }
 }

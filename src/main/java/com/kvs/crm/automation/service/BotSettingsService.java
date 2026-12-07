@@ -28,12 +28,20 @@ public class BotSettingsService {
 
     /** The texts the bot sends. Also the defaults before an admin saves anything. */
     public record Texts(String languageQuestion, String labelEnglish, String labelHindi, String labelOther, String productQuestion,
-                        String branchQuestion) {
+                        String branchQuestion, String afterHoursText) {
         public static final String DEFAULT_BRANCH_QUESTION = "Which branch would you like to visit?";
+        /** {hours} is the tenant's hours in words, {opening} the next opening; the server fills them in */
+        public static final String DEFAULT_AFTER_HOURS = "Thanks for your message! We are open {hours}. We will reply from {opening}.";
         public static final Texts DEFAULTS = new Texts("Hi! Which language would you like us to use?",
-                "English", "Hindi", "Other", "Which product are you interested in?", DEFAULT_BRANCH_QUESTION);
+                "English", "Hindi", "Other", "Which product are you interested in?", DEFAULT_BRANCH_QUESTION, DEFAULT_AFTER_HOURS);
 
-        /** Without a branch question (an older client): the default one is used */
+        /** Without an after-hours text (an older client): the default one is used */
+        public Texts(String languageQuestion, String labelEnglish, String labelHindi, String labelOther, String productQuestion,
+                     String branchQuestion) {
+            this(languageQuestion, labelEnglish, labelHindi, labelOther, productQuestion, branchQuestion, DEFAULT_AFTER_HOURS);
+        }
+
+        /** Without a branch question either (an older client): the default one is used */
         public Texts(String languageQuestion, String labelEnglish, String labelHindi, String labelOther, String productQuestion) {
             this(languageQuestion, labelEnglish, labelHindi, labelOther, productQuestion, DEFAULT_BRANCH_QUESTION);
         }
@@ -58,11 +66,12 @@ public class BotSettingsService {
     /** The texts the bot uses now. The bot calls this itself, so it does not check who is asking. */
     public Texts current() {
         List<Texts> rows = jdbc.query(
-                "SELECT language_question, label_english, label_hindi, label_other, product_question, branch_question "
+                "SELECT language_question, label_english, label_hindi, label_other, product_question, branch_question, after_hours_text "
                         + "FROM bot_settings WHERE tenant_id = ?",
                 (rs, i) -> new Texts(rs.getString("language_question"), rs.getString("label_english"), rs.getString("label_hindi"),
                         rs.getString("label_other"), rs.getString("product_question"),
-                        rs.getString("branch_question") == null ? Texts.DEFAULT_BRANCH_QUESTION : rs.getString("branch_question")),
+                        orDefault(rs.getString("branch_question"), Texts.DEFAULT_BRANCH_QUESTION),
+                        orDefault(rs.getString("after_hours_text"), Texts.DEFAULT_AFTER_HOURS)),
                 tenant());
         return rows.isEmpty() ? Texts.DEFAULTS : rows.get(0);
     }
@@ -84,14 +93,17 @@ public class BotSettingsService {
                 clean(body.labelOther(), "The Other button", BUTTON_MAX),
                 clean(body.productQuestion(), "The product question", BODY_MAX),
                 body.branchQuestion() == null || body.branchQuestion().isBlank()
-                        ? Texts.DEFAULT_BRANCH_QUESTION : clean(body.branchQuestion(), "The branch question", BODY_MAX));
-        jdbc.update("INSERT INTO bot_settings (tenant_id, language_question, label_english, label_hindi, label_other, product_question, branch_question, updated_at, updated_by) "
-                        + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                        ? Texts.DEFAULT_BRANCH_QUESTION : clean(body.branchQuestion(), "The branch question", BODY_MAX),
+                body.afterHoursText() == null || body.afterHoursText().isBlank()
+                        ? Texts.DEFAULT_AFTER_HOURS : clean(body.afterHoursText(), "The after-hours reply", BODY_MAX));
+        jdbc.update("INSERT INTO bot_settings (tenant_id, language_question, label_english, label_hindi, label_other, product_question, branch_question, after_hours_text, updated_at, updated_by) "
+                        + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                         + "ON CONFLICT (tenant_id) DO UPDATE SET language_question = EXCLUDED.language_question, label_english = EXCLUDED.label_english, "
                         + "label_hindi = EXCLUDED.label_hindi, label_other = EXCLUDED.label_other, product_question = EXCLUDED.product_question, "
-                        + "branch_question = EXCLUDED.branch_question, updated_at = EXCLUDED.updated_at, updated_by = EXCLUDED.updated_by",
+                        + "branch_question = EXCLUDED.branch_question, after_hours_text = EXCLUDED.after_hours_text, "
+                        + "updated_at = EXCLUDED.updated_at, updated_by = EXCLUDED.updated_by",
                 tenant(), t.languageQuestion(), t.labelEnglish(), t.labelHindi(), t.labelOther(), t.productQuestion(), t.branchQuestion(),
-                Timestamp.from(clock.instant()), caller.id().toString());
+                t.afterHoursText(), Timestamp.from(clock.instant()), caller.id().toString());
         return t;
     }
 
@@ -125,9 +137,11 @@ public class BotSettingsService {
     /** Deletes a product that no rep is set up for. Leads already tagged with it keep their product text. */
     public void deleteProduct(UserRef caller, UUID id) {
         access.requireAdmin(caller);
-        Integer reps = jdbc.queryForObject("SELECT count(*) FROM rep_skill WHERE skill_id = ?", Integer.class, id);
-        if (reps != null && reps > 0) {
-            throw ApiException.conflict("product_in_use", "Reps are set up for this product. Take it off them first.");
+        List<String> reps = jdbc.queryForList("SELECT u.name FROM rep_skill rs JOIN common.users u ON u.id = rs.user_id "
+                + "WHERE rs.skill_id = ? ORDER BY u.name", String.class, id);
+        if (!reps.isEmpty()) {
+            throw ApiException.conflict("product_in_use", "Still set up for this product: " + String.join(", ", reps)
+                    + ". Take it off them on the Team page first.");
         }
         if (jdbc.update("DELETE FROM skill WHERE id = ? AND type = 'PRODUCT'", id) == 0) {
             throw ApiException.notFound();
@@ -156,6 +170,11 @@ public class BotSettingsService {
     static String slug(String label) {
         String s = label.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9]+", "-").replaceAll("^-+|-+$", "");
         return s.isEmpty() ? "product" : s;
+    }
+
+    /** The saved text, or the built-in one when none was saved (NULL in the table) */
+    private static String orDefault(String saved, String builtIn) {
+        return saved == null ? builtIn : saved;
     }
 
     private static String clean(String value, String what, int max) {

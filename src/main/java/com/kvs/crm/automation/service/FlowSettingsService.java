@@ -30,10 +30,6 @@ public class FlowSettingsService {
 
     public static final String LEAD_INTAKE = "Lead intake";
     static final String DOCTOR_QUESTION_HI = "आप किस डॉक्टर से मिलना चाहेंगे?";
-    static final String LANGUAGE_QUESTION_HI = "नमस्ते! आप किस भाषा में बात करना चाहेंगे?";
-    static final String LABEL_ENGLISH_HI = "अंग्रेज़ी";
-    static final String LABEL_HINDI_HI = "हिंदी";
-    static final String LABEL_OTHER_HI = "अन्य";
     static final String PRODUCT_QUESTION_HI = "आप किस उत्पाद में रुचि रखते हैं?";
     static final String BRANCH_QUESTION_HI = "आप किस शाखा में आना चाहेंगे?";
 
@@ -117,35 +113,35 @@ public class FlowSettingsService {
         nodes.put("start", node("start").put("next", "ask_language"));
 
         ObjectNode language = node("send_buttons").put("save_to", "contact.language");
-        language.set("text", withHindi(texts.languageQuestion(), Texts.DEFAULTS.languageQuestion(), LANGUAGE_QUESTION_HI));
+        language.put("text", texts.languageQuestion());
         ArrayNode buttons = language.putArray("buttons");
         buttons.add(json.createObjectNode().put("reply_id", "lang:en").put("value", "en").put("next", "ask_product")
-                .set("title", withHindi(texts.labelEnglish(), Texts.DEFAULTS.labelEnglish(), LABEL_ENGLISH_HI)));
+                .put("title", texts.labelEnglish()));
         buttons.add(json.createObjectNode().put("reply_id", "lang:hi").put("value", "hi").put("next", "ask_product")
-                .set("title", withHindi(texts.labelHindi(), Texts.DEFAULTS.labelHindi(), LABEL_HINDI_HI)));
+                .put("title", texts.labelHindi()));
         buttons.add(json.createObjectNode().put("reply_id", "lang:other").put("value", "other").put("next", "ask_product")
-                .set("title", withHindi(texts.labelOther(), Texts.DEFAULTS.labelOther(), LABEL_OTHER_HI)));
+                .put("title", texts.labelOther()));
         nodes.put("ask_language", language);
 
         // Then the branch, before the doctor: a doctor works at one branch, so the doctor list is that branch's doctors
         ObjectNode product = node("send_list").put("source", "products").put("save_to", "lead.product")
                 .put("next", "ask_branch").put("empty_next", "ask_branch");
-        product.set("text", withHindi(texts.productQuestion(), Texts.DEFAULTS.productQuestion(), PRODUCT_QUESTION_HI));
-        product.set("button_label", both("Choose", "चुनें"));
+        product.put("text", texts.productQuestion());
+        product.put("button_label", "Choose");
         nodes.put("ask_product", product);
 
         // Asked only with 2 or more active branches; the lead's branch is the one it is moved to, or its own
         ObjectNode branch = node("send_list").put("source", "branches").put("save_to", "lead.branch").put("when_one", "skip")
                 .put("next", "ask_doctor").put("empty_next", "ask_doctor");
-        branch.set("text", withHindi(texts.branchQuestion(), Texts.DEFAULT_BRANCH_QUESTION, BRANCH_QUESTION_HI));
-        branch.set("button_label", both("Choose", "चुनें"));
+        branch.put("text", texts.branchQuestion());
+        branch.put("button_label", "Choose");
         nodes.put("ask_branch", branch);
 
         // The doctors of the product at the lead's branch. With one of them, the lead gets that doctor without a question (as the bot did)
         ObjectNode doctor = node("send_list").put("source", "doctors").put("save_to", "lead.doctor").put("when_one", "pick")
                 .put("next", "route").put("empty_next", "route");
-        doctor.set("text", both(BotService.DOCTOR_QUESTION, DOCTOR_QUESTION_HI));
-        doctor.set("button_label", both("Choose", "चुनें"));
+        doctor.put("text", BotService.DOCTOR_QUESTION);
+        doctor.put("button_label", "Choose");
         nodes.put("ask_doctor", doctor);
 
         nodes.put("route", node("route"));
@@ -163,22 +159,6 @@ public class FlowSettingsService {
 
     private ObjectNode node(String type) {
         return json.createObjectNode().put("type", type);
-    }
-
-    private ObjectNode en(String text) {
-        return json.createObjectNode().put("en", text);
-    }
-
-    private ObjectNode both(String en, String hi) {
-        return json.createObjectNode().put("en", en).put("hi", hi);
-    }
-
-    /**
-     * English from the admin's text, with the Hindi default only while the admin has kept the built-in English. A
-     * changed English text has no Hindi until someone writes one, so the checks panel warns about it.
-     */
-    private ObjectNode withHindi(String en, String defaultEn, String defaultHi) {
-        return en.equals(defaultEn) ? both(en, defaultHi) : en(en);
     }
 
     private static String tenant() {

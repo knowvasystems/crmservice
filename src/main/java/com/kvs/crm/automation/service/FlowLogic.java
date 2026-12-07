@@ -57,22 +57,18 @@ public final class FlowLogic {
     }
 
     /**
-     * The text in the customer's language. A text is either a plain string or {"en": …, "hi": …}; Hindi is used for a
-     * Hindi customer when it is filled, otherwise English.
+     * The text of a step: one text, sent to every customer. A text is a plain string. Flows saved before the editor
+     * kept one text stored {"en": …, "hi": …}; for those the English is sent, or the Hindi when there is no English.
      */
-    public static String text(JsonNode value, String language) {
+    public static String text(JsonNode value) {
         if (value == null || value.isNull() || value.isMissingNode()) {
             return "";
         }
         if (value.isTextual()) {
             return value.asText();
         }
-        String hi = value.path("hi").asText("");
-        if ("hi".equals(language) && !hi.isBlank()) {
-            return hi;
-        }
         String en = value.path("en").asText("");
-        return en.isBlank() ? hi : en;
+        return en.isBlank() ? value.path("hi").asText("") : en;
     }
 
     /** Compares a value for a condition step: equals, not_equals, present, absent, gte (numbers) */

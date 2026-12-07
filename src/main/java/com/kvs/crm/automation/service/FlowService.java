@@ -173,7 +173,7 @@ public class FlowService {
         access.requireManager(caller);
         return Map.of(
                 "products", jdbc.queryForList("SELECT code, label FROM skill WHERE type = 'PRODUCT' ORDER BY label"),
-                "doctors", jdbc.queryForList("SELECT id, name, speciality FROM doctor WHERE active ORDER BY name"),
+                "doctors", jdbc.queryForList("SELECT id, name, speciality, branch_id AS \"branchId\" FROM doctor WHERE active ORDER BY name"),
                 "branches", jdbc.queryForList("SELECT id, name FROM branch WHERE active ORDER BY created_at"),
                 "templates", jdbc.queryForList("SELECT id, name, language, body, variables::text AS variables FROM whatsapp_template "
                         + "WHERE status = 'APPROVED' AND enabled ORDER BY name"));

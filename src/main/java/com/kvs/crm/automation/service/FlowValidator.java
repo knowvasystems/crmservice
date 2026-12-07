@@ -247,25 +247,19 @@ public final class FlowValidator {
         }
     }
 
-    /** A title: English is required and must fit; Hindi is warned about when it is missing */
+    /** A title: it is required and must fit */
     private static void checkTitle(String key, JsonNode title, int max, String prefix, List<Issue> out) {
         String en = en(title);
         if (en.isBlank()) {
-            out.add(new Issue(ERROR, key, prefix + "_missing", "A button or row has no English title"));
+            out.add(new Issue(ERROR, key, prefix + "_missing", "A button or row has no title"));
         } else if (en.codePointCount(0, en.length()) > max) {
             out.add(new Issue(ERROR, key, prefix + "_long", "A title is longer than " + max + " characters"));
-        }
-        if (hi(title).isBlank()) {
-            out.add(new Issue(WARNING, key, "hi_missing", "A title has no Hindi text"));
         }
     }
 
     private static void checkText(String key, JsonNode text, String code, String message, List<Issue> out) {
         if (en(text).isBlank()) {
             out.add(new Issue(ERROR, key, code, message));
-        }
-        if (hi(text).isBlank()) {
-            out.add(new Issue(WARNING, key, "hi_missing", "The text has no Hindi version"));
         }
     }
 
@@ -336,19 +330,15 @@ public final class FlowValidator {
         return c.hasNonNull(field) ? c.get(field).asText() : null;
     }
 
-    /** English text: a plain string or {"en": …} */
+    /** The text as the engine sends it: a plain string; an old {"en": …, "hi": …} gives its English, else its Hindi */
     static String en(JsonNode v) {
         if (v == null || v.isNull() || v.isMissingNode()) {
             return "";
         }
-        return v.isTextual() ? v.asText().trim() : v.path("en").asText("").trim();
-    }
-
-    /** Hindi text: only in {"hi": …}; a plain string has none */
-    static String hi(JsonNode v) {
-        if (v == null || v.isNull() || v.isMissingNode() || v.isTextual()) {
-            return "";
+        if (v.isTextual()) {
+            return v.asText().trim();
         }
-        return v.path("hi").asText("").trim();
+        String en = v.path("en").asText("").trim();
+        return en.isEmpty() ? v.path("hi").asText("").trim() : en;
     }
 }

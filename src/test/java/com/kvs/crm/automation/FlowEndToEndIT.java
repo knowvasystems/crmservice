@@ -34,7 +34,7 @@ import static org.mockito.Mockito.when;
  * One complete new-lead flow, run from start to route through the real engine (QA: flow end to end).
  *
  * start → welcome (message, English) → language (buttons: English / Hindi, saved to contact.language)
- *       → product (list, Hindi for a Hindi customer) → route to rep.
+ *       → product (list, the same text for every customer) → route to rep.
  *
  * WhatsApp is mocked, so nothing reaches a phone. The test checks the messages in order, the saved answers, the
  * language of each text, the run's events and that the lead was routed to a rep.
@@ -73,21 +73,21 @@ class FlowEndToEndIT {
         insertEndToEndFlow();
     }
 
-    /** The whole flow, as the editor would save it: one row per step, texts in English and Hindi where a customer reads them */
+    /** The whole flow, as the editor saves it: one row per step, one text for each message, button and row */
     private void insertEndToEndFlow() {
         UUID flow = jdbc.queryForObject("INSERT INTO " + SCHEMA + ".flow (tenant_id, name, status, trigger_type, entry_node_key, fallback_policy) "
                 + "VALUES (?, 'E2E lead flow', 'ACTIVE', 'NEW_LEAD', 'start', CAST('{}' AS jsonb)) RETURNING id", UUID.class, TENANT);
         node(flow, "start", "start", "{\"next\":\"welcome\"}");
-        node(flow, "welcome", "send_message", "{\"text\":{\"en\":\"Welcome to our clinic\",\"hi\":\"हमारे क्लिनिक में आपका स्वागत है\"},\"next\":\"language\"}");
-        node(flow, "language", "send_buttons", "{\"text\":{\"en\":\"Which language would you like?\",\"hi\":\"आप कौन सी भाषा पसंद करेंगे?\"},"
+        node(flow, "welcome", "send_message", "{\"text\":\"Welcome to our clinic\",\"next\":\"language\"}");
+        node(flow, "language", "send_buttons", "{\"text\":\"Which language would you like?\","
                 + "\"save_to\":\"contact.language\",\"buttons\":["
-                + "{\"reply_id\":\"lang:en\",\"title\":{\"en\":\"English\",\"hi\":\"अंग्रेज़ी\"},\"value\":\"en\",\"next\":\"product\"},"
-                + "{\"reply_id\":\"lang:hi\",\"title\":{\"en\":\"Hindi\",\"hi\":\"हिन्दी\"},\"value\":\"hi\",\"next\":\"product\"}]}");
+                + "{\"reply_id\":\"lang:en\",\"title\":\"English\",\"value\":\"en\",\"next\":\"product\"},"
+                + "{\"reply_id\":\"lang:hi\",\"title\":\"Hindi\",\"value\":\"hi\",\"next\":\"product\"}]}");
         node(flow, "product", "send_list", "{\"source\":\"static\",\"save_to\":\"lead.product\",\"next\":\"route\","
-                + "\"text\":{\"en\":\"Which product are you interested in?\",\"hi\":\"आप किस उत्पाद में रुचि रखते हैं?\"},"
-                + "\"button_label\":{\"en\":\"Choose\",\"hi\":\"चुनें\"},\"rows\":["
-                + "{\"reply_id\":\"prod:product-a\",\"title\":{\"en\":\"Product A\",\"hi\":\"उत्पाद A\"},\"value\":\"product-a\"},"
-                + "{\"reply_id\":\"prod:product-b\",\"title\":{\"en\":\"Product B\",\"hi\":\"उत्पाद B\"},\"value\":\"product-b\"}]}");
+                + "\"text\":\"Which product are you interested in?\","
+                + "\"button_label\":\"Choose\",\"rows\":["
+                + "{\"reply_id\":\"prod:product-a\",\"title\":\"Product A\",\"value\":\"product-a\"},"
+                + "{\"reply_id\":\"prod:product-b\",\"title\":\"Product B\",\"value\":\"product-b\"}]}");
         node(flow, "route", "route", "{}");
     }
 
@@ -111,7 +111,7 @@ class FlowEndToEndIT {
     }
 
     @Test
-    void aHindiCustomerIsWelcomedAskedAndRoutedToARep() {
+    void aHindiAnswerIsSavedButEveryCustomerGetsTheSameText() {
         TenantContext.runAs(TENANT, () -> assertThat(flows.startNewLead(contact, deal, conversation, NOW)).isTrue());
 
         // The welcome message and the language question go out before the customer has said anything
@@ -123,9 +123,9 @@ class FlowEndToEndIT {
         assertThat(jdbc.queryForObject("SELECT language FROM " + SCHEMA + ".contacts WHERE id = ?", String.class, contact))
                 .isEqualTo("hi");
 
-        // From here the customer reads Hindi: the list question and its rows are in Hindi
-        verify(whatsapp).sendList(anyString(), anyString(), eq("आप किस उत्पाद में रुचि रखते हैं?"), eq("चुनें"),
-                argThat((List<Map<String, String>> rows) -> rowsAre(rows, "उत्पाद A", "उत्पाद B")));
+        // The answer is saved, but the list question and its rows are the same text as for an English customer
+        verify(whatsapp).sendList(anyString(), anyString(), eq("Which product are you interested in?"), eq("Choose"),
+                argThat((List<Map<String, String>> rows) -> rowsAre(rows, "Product A", "Product B")));
         assertThat(run().get("current_node_key")).isEqualTo("product");
 
         TenantContext.runAs(TENANT, () -> flows.onCustomerReply(contact, "prod:product-a", NOW));
@@ -140,8 +140,8 @@ class FlowEndToEndIT {
         var order = inOrder(whatsapp);
         order.verify(whatsapp).sendText(anyString(), anyString(), eq("Welcome to our clinic"));
         order.verify(whatsapp).sendButtons(anyString(), anyString(), eq("Which language would you like?"), anyList());
-        order.verify(whatsapp).sendList(anyString(), anyString(), eq("आप किस उत्पाद में रुचि रखते हैं?"), eq("चुनें"), anyList());
-        verify(whatsapp, never()).sendButtons(anyString(), anyString(), eq("आप कौन सी भाषा पसंद करेंगे?"), anyList());
+        order.verify(whatsapp).sendList(anyString(), anyString(), eq("Which product are you interested in?"), eq("Choose"), anyList());
+        verify(whatsapp).sendButtons(anyString(), anyString(), eq("Which language would you like?"), anyList());
 
         assertThat(events(run().get("id"))).startsWith("STARTED", "SENT", "SENT", "REPLY", "SAVED", "SENT", "REPLY", "SAVED", "ROUTED");
     }

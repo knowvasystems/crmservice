@@ -75,13 +75,6 @@ class FlowApiIT {
         assertThat(flow.canActivate()).isTrue();
     }
 
-    /** The starter's default questions and buttons come with Hindi, so the checks panel shows no "Hindi missing" */
-    @Test
-    void aLeadIntakeStarterHasHindiForItsDefaultTexts() {
-        FlowDetail flow = leadIntake();
-        assertThat(flow.issues()).extracting(i -> i.code()).doesNotContain("hi_missing");
-    }
-
     @Test
     void aDraftSavesWithItsProblemsAndCannotBeActivated() {
         FlowDetail flow = leadIntake();
