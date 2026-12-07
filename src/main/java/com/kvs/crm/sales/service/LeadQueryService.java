@@ -28,6 +28,7 @@ public class LeadQueryService {
                     + "d.quantity, d.size, d.delivery_address, "
                     + "d.lost_reason, d.first_response_at, d.version, d.conversation_id, s.code AS stage, "
                     + "c.id AS contact_id, c.name AS contact_name, c.phone AS contact_phone, c.language AS contact_language, "
+                    + "c.delivery_address AS contact_delivery_address, "
                     + "cv.last_message_text, cv.last_message_at, cv.last_inbound_at, lr.sla_due_at, lr.queued_at, "
                     + "d.entry_number, b.id AS branch_id, b.name AS branch_name, "
                     // The number the lead came in on, for people: its label, else its phone (docs/plans/10-multiple-numbers.md)
@@ -212,6 +213,7 @@ public class LeadQueryService {
         contact.put("name", rs.getString("contact_name"));
         contact.put("phone", rs.getString("contact_phone"));
         contact.put("language", rs.getString("contact_language"));
+        contact.put("deliveryAddress", rs.getString("contact_delivery_address"));
         m.put("contact", contact);
         m.put("lastMessageText", rs.getString("last_message_text"));
         m.put("lastMessageAt", instant(rs.getTimestamp("last_message_at")));

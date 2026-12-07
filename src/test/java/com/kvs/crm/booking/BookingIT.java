@@ -348,6 +348,45 @@ class BookingIT {
                 15, BigDecimal.TEN, true, UUID.fromString("44444444-0000-4000-8000-000000000004"))))).isEqualTo("bad_branch");
     }
 
+    @Test
+    void aDoctorWithAnOpenAppointmentCannotBeDeleted() {
+        UUID lead = newLead(jdbc, null, null);
+        book(MANAGER_USER, lead, at(7, 14, 0));
+        assertThat(codeOf(() -> doctors.delete(MANAGER_USER, doctor, NOW))).isEqualTo("doctor_has_open_appointments");
+        assertThat(as(() -> doctors.list(MANAGER_USER, null, null, null, true))).anyMatch(d -> doctor.equals(d.get("id")));
+    }
+
+    @Test
+    void aDoctorWithOnlyCancelledOrPastAppointmentsIsDeletedAndHidden() {
+        UUID lead = newLead(jdbc, null, null);
+        UUID appointment = book(MANAGER_USER, lead, at(7, 14, 0));
+        jdbc.update("UPDATE " + SCHEMA + ".appointment SET status = 'CANCELLED' WHERE id = ?", appointment);
+        assertThat(codeOf(() -> doctors.delete(MANAGER_USER, doctor, NOW))).isNull();
+
+        assertThat(as(() -> doctors.list(MANAGER_USER, null, null, null, true))).noneMatch(d -> doctor.equals(d.get("id")));
+        assertThat(as(() -> doctors.list(REP_USER, null, null, null, false))).noneMatch(d -> doctor.equals(d.get("id")));
+        assertThat(codeOf(() -> doctors.update(MANAGER_USER, doctor, new Input(null, null, null, null, null, true, null))))
+                .isNotNull();
+    }
+
+    @Test
+    void anAppointmentOnAnEarlierDayDoesNotBlockDelete() {
+        UUID lead = newLead(jdbc, null, null);
+        UUID appointment = book(MANAGER_USER, lead, at(7, 14, 0));
+        jdbc.update("UPDATE " + SCHEMA + ".appointment SET start_at = ?, end_at = ? WHERE id = ?",
+                java.sql.Timestamp.from(at(6, 14, 0)),
+                java.sql.Timestamp.from(at(6, 14, 15)), appointment);
+        assertThat(codeOf(() -> doctors.delete(MANAGER_USER, doctor, NOW))).isNull();
+    }
+
+    @Test
+    void anAppointmentLaterTodayBlocksDelete() {
+        UUID lead = newLead(jdbc, null, null);
+        book(MANAGER_USER, lead, at(7, 18, 0));
+        assertThat(codeOf(() -> doctors.delete(MANAGER_USER, doctor, at(7, 9, 0))))
+                .isEqualTo("doctor_has_open_appointments");
+    }
+
     // ---- lead lifecycle ----
 
     @Test

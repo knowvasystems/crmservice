@@ -179,6 +179,23 @@ class LeadApiIT {
     }
 
     @Test
+    void theLeadsDeliveryAddressIsSavedToItsContact() {
+        UUID lead = leadOwnedBy(RAVI);
+        assertThatThrownBy(() -> TenantContext.runAs(TENANT, () -> stages.saveAddressToContact(REP_RAVI, lead, NOW)))
+                .isInstanceOf(ApiException.class)
+                .extracting("code").isEqualTo("no_address");
+
+        TenantContext.runAs(TENANT, () -> stages.setOrder(REP_RAVI, lead, 2, "L", "  7 Park Street, Pune ", NOW));
+        TenantContext.runAs(TENANT, () -> stages.saveAddressToContact(REP_RAVI, lead, NOW));
+
+        var detail = TenantContext.callAs(TENANT, () -> queries.detail(REP_RAVI, lead, NOW));
+        @SuppressWarnings("unchecked")
+        var contact = (java.util.Map<String, Object>) detail.get("contact");
+        assertThat(contact.get("deliveryAddress")).isEqualTo("7 Park Street, Pune");
+        assertThat(detail.get("deliveryAddress")).isEqualTo("7 Park Street, Pune");
+    }
+
+    @Test
     void repCannotListAllOrQueueAndCannotOpenAnotherReps_lead() {
         UUID meenas = leadOwnedBy(MEENA);
 

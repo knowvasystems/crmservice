@@ -167,6 +167,21 @@ public class LeadStageService {
         }
     }
 
+    /**
+     * Copies the lead's delivery address onto its customer's contact, so the customer's next lead can start from it.
+     * The lead keeps its own address. Refused when the lead has no address.
+     */
+    @Transactional
+    public void saveAddressToContact(UserRef caller, UUID dealId, Instant now) {
+        access.requireView(caller, dealId);
+        String address = jdbc.queryForObject("SELECT delivery_address FROM deals WHERE id = ?", String.class, dealId);
+        if (address == null || address.isBlank()) {
+            throw ApiException.badRequest("no_address", "Add a delivery address to the lead first.");
+        }
+        jdbc.update("UPDATE contacts SET delivery_address = ?, updated_at = ? "
+                + "WHERE id = (SELECT contact_id FROM deals WHERE id = ?)", address, Timestamp.from(now), dealId);
+    }
+
     private static String blankToNull(String value) {
         return value == null || value.isBlank() ? null : value.trim();
     }

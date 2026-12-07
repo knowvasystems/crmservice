@@ -3,6 +3,7 @@ package com.kvs.crm.booking.service;
 import com.kvs.core.tenancy.TenantContext;
 import com.kvs.crm.auth.service.LeadAccess;
 import com.kvs.crm.auth.service.UserDirectory.UserRef;
+import com.kvs.crm.routing.service.BusinessHours;
 import com.kvs.crm.web.ApiException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
@@ -11,6 +12,7 @@ import org.springframework.transaction.annotation.Transactional;
 import java.math.BigDecimal;
 import java.sql.Timestamp;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.time.LocalTime;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
@@ -53,7 +55,7 @@ public class DoctorService {
         }
         StringBuilder sql = new StringBuilder("SELECT d.id, d.name, d.speciality, d.languages, d.slot_minutes AS \"slotMinutes\", "
                 + "d.fee, d.active, d.branch_id AS \"branchId\", b.name AS \"branchName\" "
-                + "FROM doctor d JOIN branch b ON b.id = d.branch_id WHERE (d.active OR CAST(? AS boolean))");
+                + "FROM doctor d JOIN branch b ON b.id = d.branch_id WHERE d.deleted_at IS NULL AND (d.active OR CAST(? AS boolean))");
         List<Object> args = new ArrayList<>();
         args.add(includeInactive);
         if (branchId != null) {
@@ -105,7 +107,8 @@ public class DoctorService {
         }
         int updated = jdbc.update("UPDATE doctor SET name = COALESCE(?, name), speciality = COALESCE(?, speciality), "
                         + "languages = COALESCE(?, languages), slot_minutes = COALESCE(?, slot_minutes), "
-                        + "fee = COALESCE(?, fee), active = COALESCE(?, active), branch_id = COALESCE(?, branch_id) WHERE id = ?",
+                        + "fee = COALESCE(?, fee), active = COALESCE(?, active), branch_id = COALESCE(?, branch_id) "
+                        + "WHERE id = ? AND deleted_at IS NULL",
                 in.name() == null ? null : in.name().trim(), in.speciality() == null ? null : in.speciality().trim(),
                 in.languages() == null ? null : languagesArray(in.languages()), in.slotMinutes(), in.fee(), in.active(),
                 in.branchId(), doctorId);
@@ -114,7 +117,26 @@ public class DoctorService {
         }
     }
 
-    /** Replaces all of a doctor's weekly blocks. Each block ends after it starts, and blocks on one day may not overlap. */
+    /**
+     * Deletes a doctor (soft: the row stays, so its appointments keep their doctor). Refused while the doctor has a live
+     * appointment dated today (IST) or later: the manager cancels or moves it first. Earlier days do not block.
+     */
+    @Transactional
+    public void delete(UserRef caller, UUID doctorId, Instant now) {
+        access.requireManager(caller);
+        requireDoctor(doctorId);
+        Timestamp fromToday = Timestamp.from(LocalDate.ofInstant(now, BusinessHours.ZONE).atStartOfDay(BusinessHours.ZONE).toInstant());
+        Integer open = jdbc.queryForObject("SELECT count(*) FROM appointment WHERE doctor_id = ? "
+                + "AND status IN ('HELD','BOOKED','CONFIRMED') AND start_at >= ?", Integer.class, doctorId, fromToday);
+        if (open != null && open > 0) {
+            throw ApiException.conflict("doctor_has_open_appointments",
+                    "This doctor has " + open + " open appointment(s). Cancel or move them before deleting the doctor.");
+        }
+        jdbc.update("UPDATE doctor SET active = false, deleted_at = ? WHERE id = ? AND deleted_at IS NULL",
+                Timestamp.from(now), doctorId);
+    }
+
+    /** Replaces all of a doctor's weekly blocks.Each block ends after it starts, and blocks on one day may not overlap. */
     @Transactional
     public void replaceSchedule(UserRef caller, UUID doctorId, List<Block> blocks) {
         access.requireManager(caller);

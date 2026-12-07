@@ -70,6 +70,12 @@ public class DoctorController {
         return ResponseEntity.noContent().build();
     }
 
+    @DeleteMapping("/{id}")
+    public ResponseEntity<Void> delete(@PathVariable UUID id, Principal principal) {
+        doctors.delete(currentUser.require(principal), id, clock.instant());
+        return ResponseEntity.noContent().build();
+    }
+
     @GetMapping("/{id}/schedule")
     public ResponseEntity<List<Map<String, Object>>> schedule(@PathVariable UUID id) {
         return ResponseEntity.ok(doctors.schedule(id));

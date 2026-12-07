@@ -8,6 +8,7 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PatchMapping;
 import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
@@ -79,6 +80,14 @@ public class LeadController {
     public ResponseEntity<Object> order(@PathVariable UUID id, @RequestBody OrderBody body, Principal principal) {
         UserRef caller = currentUser.require(principal);
         stages.setOrder(caller, id, body.quantity(), body.size(), body.deliveryAddress(), clock.instant());
+        return ResponseEntity.ok(queries.detail(caller, id, clock.instant()));
+    }
+
+    /** Copies the lead's delivery address to its customer's contact. Returns the lead as it now is. */
+    @PostMapping("/{id}/save-address-to-contact")
+    public ResponseEntity<Object> saveAddressToContact(@PathVariable UUID id, Principal principal) {
+        UserRef caller = currentUser.require(principal);
+        stages.saveAddressToContact(caller, id, clock.instant());
         return ResponseEntity.ok(queries.detail(caller, id, clock.instant()));
     }
 
