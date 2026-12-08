@@ -158,6 +158,21 @@ class FlowApiIT {
     }
 
     @Test
+    void aManualFlowCanBeTurnedOnAndAKeywordFlowCannotYet() {
+        FlowDetail manual = asTenant(() -> flows.create(ADMIN, new CreateBody("Product sale", "blank", "MANUAL", null)));
+        NodeBody start = new NodeBody("start", "start", json.createObjectNode().put("next", "route"), 0, 0);
+        NodeBody route = new NodeBody("route", "route", json.createObjectNode(), 0, 100);
+        asTenant(() -> flows.save(ADMIN, manual.id(), new FlowBody(manual.name(), null, "MANUAL", json.createObjectNode(), null, "start",
+                List.of(start, route))));
+        assertThat(asTenant(() -> flows.activate(ADMIN, manual.id())).status()).isEqualTo("ACTIVE");
+
+        FlowDetail keyword = asTenant(() -> flows.create(ADMIN, new CreateBody("Price words", "blank", "KEYWORD", null)));
+        assertThatThrownBy(() -> asTenant(() -> flows.activate(ADMIN, keyword.id())))
+                .isInstanceOf(ApiException.class)
+                .satisfies(e -> assertThat(((ApiException) e).code()).isEqualTo("trigger_not_supported"));
+    }
+
+    @Test
     void aStarterThatDoesNotExistYetIsRefused() {
         assertThatThrownBy(() -> asTenant(() -> flows.create(ADMIN, new CreateBody("Booking", "booking", "MANUAL", null))))
                 .isInstanceOf(ApiException.class)

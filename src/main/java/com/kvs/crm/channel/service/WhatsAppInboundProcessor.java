@@ -24,9 +24,7 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Clock;
 import java.time.Instant;
-import java.time.format.DateTimeFormatter;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -139,7 +137,9 @@ public class WhatsAppInboundProcessor {
         if (opened.created()) {
             // A new lead: the bot qualifies it first (it routes when the bot is done), or routes it now if the bot cannot start
             conversationRepository.flush(); // the bot and routing read and write these rows with plain SQL
-            if (!hours.isOpen(at)) {
+            // Outside hours, the customer is told when the business opens: by the new-lead flow when it checks the hours
+            // itself (its after_hours_text step), otherwise here
+            if (!hours.isOpen(at) && !bot.flowHandlesAfterHours(opened.deal().getId())) {
                 afterHoursReply(contact.getId(), conversation.getId(), at);
             }
             if (!bot.start(contact.getId(), opened.deal().getId(), conversation.getId(), at)) {
@@ -194,9 +194,7 @@ public class WhatsAppInboundProcessor {
      * after now. Any other text is sent as it is.
      */
     static String afterHoursText(String template, BusinessHours.Week week, Instant now) {
-        String opening = DateTimeFormatter.ofPattern("EEE d MMM, h:mm a", Locale.ENGLISH)
-                .format(week.nextOpening(now).atZone(BusinessHours.ZONE));
-        return template.replace("{hours}", week.describe()).replace("{opening}", opening);
+        return template.replace("{hours}", week.describe()).replace("{opening}", week.describeOpening(now));
     }
 
     /** Moves a message status forward only, because Meta can deliver status updates out of order. */

@@ -99,6 +99,41 @@ public class AppointmentService {
     }
 
     /**
+     * Books the slot a customer chose in a WhatsApp flow, for the lead's doctor. No user is signed in: the appointment's
+     * source is BOT and booked_by is NULL. It sends no message: the flow says what to tell the customer. A slot that is
+     * not offered any more, or was taken, is 409 SLOT_TAKEN or 400 not_a_slot, so the flow can ask again.
+     *
+     * The engine runs inside the customer's message transaction, where a database error from the EXCLUDE constraint
+     * would abort everything, so the slot is checked free here, with the lead locked, before the insert.
+     */
+    @Transactional
+    public UUID bookForCustomer(UUID dealId, Instant startAt) {
+        Instant now = clock.instant();
+        UUID contactId = lockLead(dealId);
+        List<UUID> doctors = jdbc.query("SELECT doctor_id FROM deals WHERE id = ?", (rs, i) -> rs.getObject("doctor_id", UUID.class), dealId);
+        UUID doctorId = doctors.isEmpty() ? null : doctors.get(0);
+        if (doctorId == null) {
+            throw ApiException.badRequest("no_doctor", "The lead has no doctor to book with");
+        }
+        requireNoUpcoming(dealId, now);
+        DoctorTerms doctor = slots.requireBookable(doctorId, startAt);
+        requireDoctorAtLeadBranch(dealId, doctorId);
+        releaseExpiredHolds(doctorId, now);
+        Integer taken = jdbc.queryForObject("SELECT count(*) FROM appointment WHERE doctor_id = ? AND status IN ('HELD','BOOKED','CONFIRMED') "
+                + "AND tstzrange(start_at, end_at) && tstzrange(?, ?)", Integer.class, doctorId, Timestamp.from(startAt),
+                Timestamp.from(startAt.plus(Duration.ofMinutes(doctor.slotMinutes()))));
+        if (taken != null && taken > 0) {
+            throw ApiException.conflict("SLOT_TAKEN", "That slot was just taken");
+        }
+        String tenant = tenant();
+        UUID id = insertRow(tenant, dealId, contactId, doctor, startAt, "BOT", null, null, null, now);
+        event(tenant, id, "BOOKED", null, "Booked by the customer in WhatsApp", now);
+        outcomes.appointmentBooked(dealId, doctor.speciality(), startAt, now);
+        publishChange(tenant, dealId, "appointment.booked", id, "BOOKED");
+        return id;
+    }
+
+    /**
      * Moves a live appointment. The old row is cancelled first, so its slot is free for the new one; both changes
      * are in one transaction, so a refused new slot leaves the old booking as it was.
      */
@@ -289,15 +324,20 @@ public class AppointmentService {
 
     private UUID insert(String tenant, UUID dealId, UUID contactId, DoctorTerms doctor, Instant startAt, UserRef by,
                         UUID rescheduledFrom, String reason, Instant now) {
+        return insertRow(tenant, dealId, contactId, doctor, startAt, by.isManager() ? "MANAGER" : "REP", by.id(),
+                rescheduledFrom, reason, now);
+    }
+
+    private UUID insertRow(String tenant, UUID dealId, UUID contactId, DoctorTerms doctor, Instant startAt, String source, UUID bookedBy,
+                           UUID rescheduledFrom, String reason, Instant now) {
         Instant endAt = startAt.plus(Duration.ofMinutes(doctor.slotMinutes()));
-        String source = by.isManager() ? "MANAGER" : "REP";
         try {
             return jdbc.queryForObject(
                     "INSERT INTO appointment (tenant_id, deal_id, contact_id, doctor_id, start_at, end_at, status, source, "
                             + "reason, booked_by, rescheduled_from, created_at, updated_at) "
                             + "VALUES (?, ?, ?, ?, ?, ?, 'BOOKED', ?, ?, ?, ?, ?, ?) RETURNING id",
                     UUID.class, tenant, dealId, contactId, doctor.id(), Timestamp.from(startAt), Timestamp.from(endAt),
-                    source, blankToNull(reason), by.id(), rescheduledFrom, Timestamp.from(now), Timestamp.from(now));
+                    source, blankToNull(reason), bookedBy, rescheduledFrom, Timestamp.from(now), Timestamp.from(now));
         } catch (DataIntegrityViolationException e) {
             if (isSlotConflict(e)) {
                 throw ApiException.conflict("SLOT_TAKEN", "That slot was just taken");

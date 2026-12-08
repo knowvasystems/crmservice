@@ -162,6 +162,19 @@ class FlowValidatorTest {
     }
 
     @Test
+    void aHandOverNeedsAFlowToHandOverTo() {
+        List<Node> nodes = List.of(
+                node("start", "start", "{\"next\":\"sale\"}"),
+                node("sale", "start_flow", "{}"));
+        assertThat(errorCodes(validate("NEW_LEAD", "start", nodes))).containsExactly("no_flow");
+        nodes = List.of(
+                node("start", "start", "{\"next\":\"sale\"}"),
+                node("sale", "start_flow", "{\"flow\":\"11111111-1111-4111-8111-111111111111\"}"));
+        // A hand-over ends the path: a new-lead flow may end in it, and it has no next step to point at
+        assertThat(errorCodes(validate("NEW_LEAD", "start", nodes))).isEmpty();
+    }
+
+    @Test
     void aTextWithoutEnglishIsAnErrorAndAPlainTextIsFine() {
         List<Node> nodes = validLeadFlow();
         nodes.set(1, node("ask", "send_message", "{\"text\":{\"en\":\"\"},\"next\":\"route\"}"));

@@ -31,15 +31,16 @@ public final class FlowValidator {
     static final String ERROR = "error";
     static final String WARNING = "warning";
 
-    static final Set<String> TYPES = Set.of("start", "send_message", "send_buttons", "send_list", "condition", "set_field", "route", "end");
+    static final Set<String> TYPES = Set.of("start", "send_message", "send_buttons", "send_list", "condition", "set_field", "book_appointment", "start_flow", "route", "end");
     /** Steps that wait for the customer; a loop must pass through one of them */
     static final Set<String> WAITING = Set.of("send_buttons", "send_list");
-    static final Set<String> SUBJECTS = Set.of("contact.language", "lead.product", "lead.doctor", "count.doctors", "count.branches");
+    static final Set<String> SUBJECTS = Set.of("contact.language", "lead.product", "lead.doctor", "count.doctors", "count.branches",
+            "business.open");
     static final Set<String> OPERATORS = Set.of("equals", "not_equals", "present", "absent", "gte");
     /** Operators that compare against a value, so the value is required */
     static final Set<String> NEEDS_VALUE = Set.of("equals", "not_equals", "gte");
-    static final Set<String> FIELDS = Set.of("contact.language", "lead.product", "lead.doctor", "lead.branch");
-    static final Set<String> SOURCES = Set.of("static", "products", "doctors", "branches");
+    static final Set<String> FIELDS = Set.of("contact.language", "lead.product", "lead.doctor", "lead.branch", "lead.quantity");
+    static final Set<String> SOURCES = Set.of("static", "products", "doctors", "branches", "days", "slots");
     static final Pattern KEY = Pattern.compile("^[a-z0-9_]{1,40}$");
     /** Meta allows 3 reply buttons per message */
     static final int MAX_BUTTONS = 3;
@@ -133,6 +134,12 @@ public final class FlowValidator {
         }
         switch (n.type() == null ? "" : n.type()) {
             case "start", "send_message", "set_field" -> t.add(ref(c, "next"));
+            case "book_appointment" -> {
+                t.add(ref(c, "next"));
+                if (c.hasNonNull("fail_next")) {
+                    t.add(c.get("fail_next").asText());
+                }
+            }
             case "condition" -> {
                 t.add(ref(c, "true_next"));
                 t.add(ref(c, "false_next"));
@@ -200,6 +207,13 @@ public final class FlowValidator {
                     out.add(new Issue(ERROR, key, "bad_operator", "The condition operator is unknown"));
                 } else if (NEEDS_VALUE.contains(op) && !c.hasNonNull("value")) {
                     out.add(new Issue(ERROR, key, "value_missing", "The condition needs a value to compare with"));
+                }
+            }
+            case "start_flow" -> {
+                // Ends this flow: the customer carries on in the other flow, which must end in Route to rep
+                String target = c.path("flow").asText("");
+                if (!target.matches("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")) {
+                    out.add(new Issue(ERROR, key, "no_flow", "Pick the flow to hand the customer over to"));
                 }
             }
             case "set_field" -> {

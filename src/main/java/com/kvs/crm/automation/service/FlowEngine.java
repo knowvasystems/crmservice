@@ -5,21 +5,31 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.kvs.core.tenancy.TenantContext;
 import com.kvs.crm.automation.service.FlowLogic.Fallback;
 import com.kvs.crm.automation.service.FlowLogic.Policy;
+import com.kvs.crm.booking.service.AppointmentService;
+import com.kvs.crm.booking.service.SlotMath;
+import com.kvs.crm.booking.service.SlotService;
 import com.kvs.crm.channel.service.ContactMessenger;
+import com.kvs.crm.channel.service.TemplateService;
+import com.kvs.crm.routing.service.BusinessHours;
 import com.kvs.crm.routing.service.RoutingEngine;
 import com.kvs.crm.sales.service.LeadBranch;
+import com.kvs.crm.web.ApiException;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
 import java.sql.Timestamp;
+import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.LocalDate;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -32,6 +42,18 @@ import java.util.UUID;
  *
  * Steps (flow_node.node_type): start, send_message, send_buttons, send_list (static rows, or rows from products,
  * doctors or branches), condition, set_field, route, end. Edges are node keys in each step's config.
+ *
+ * Hand-over: start_flow ends this run (COMPLETED, "handed_over") and starts a run of another ACTIVE flow for the same lead, so a
+ * flow can be split (Lead intake hands a buyer to Product sale). The new run's vars hold handed_from, which stops a chain of
+ * hand-overs. A target that is missing, not active, the same flow or reached by a hand-over already routes the lead to a rep.
+ *
+ * Booking (docs/plans/08, Phase 4, built in flows): the lists "days" and "slots" offer the lead's doctor's free days and times
+ * (the chosen day and time are kept in the run's vars, as vars.day and vars.slot, with vars.page for "More times"), and
+ * book_appointment books the chosen time. {{appointment.datetime}} and {{appointment.doctor}} name the booking in a message.
+ *
+ * Business hours: a condition on business.open ("true" while the tenant is open) and the text fields
+ * {{business.hours}} and {{business.opening}} let a flow send the after-hours reply itself (the after_hours_text step of
+ * Lead intake). A flow with such a condition takes that reply over from WhatsAppInboundProcessor (handlesAfterHours).
  */
 @Slf4j
 @Service
@@ -46,6 +68,18 @@ public class FlowEngine {
      * code. Joined to the lead's deal as x; the doctor's branch is checked beside it.
      */
     static final String DOCTOR_OF_PRODUCT = "trim(both '-' from regexp_replace(lower(d.speciality), '[^a-z0-9]+', '-', 'g')) = x.product";
+    /**
+     * The doctors a flow offers a lead, and accepts as its doctor: those of the lead's product, or every active doctor of
+     * its branch while the lead has no product (a flow that asks no product question, as the booking path of Lead
+     * intake). Used by the doctors list and by lead.doctor only; count.doctors and the bot keep DOCTOR_OF_PRODUCT.
+     */
+    static final String DOCTOR_FOR_LEAD = "(COALESCE(x.product, '') = '' OR " + DOCTOR_OF_PRODUCT + ")";
+    /** A list holds 10 rows: with more times than fit, 9 show and the 10th row is "More times" */
+    static final int SLOTS_PER_PAGE = MAX_LIST_ROWS - 1;
+    static final int DAYS_AHEAD = 14;
+    static final String MORE_TIMES = "more:";
+    static final DateTimeFormatter DAY_TITLE = DateTimeFormatter.ofPattern("EEE d MMM", Locale.ENGLISH);
+    static final DateTimeFormatter TIME_TITLE = DateTimeFormatter.ofPattern("h:mm a", Locale.ENGLISH);
     static final int BUTTON_TITLE_MAX = 20;
     static final int ROW_TITLE_MAX = 24;
 
@@ -70,13 +104,22 @@ public class FlowEngine {
     private final ContactMessenger messenger;
     private final RoutingEngine routing;
     private final LeadBranch leadBranch;
+    private final BusinessHours hours;
+    private final SlotService slotService;
+    private final AppointmentService appointments;
+    private final Clock clock;
 
-    public FlowEngine(JdbcTemplate jdbc, ObjectMapper json, ContactMessenger messenger, RoutingEngine routing, LeadBranch leadBranch) {
+    public FlowEngine(JdbcTemplate jdbc, ObjectMapper json, ContactMessenger messenger, RoutingEngine routing, LeadBranch leadBranch,
+                      BusinessHours hours, SlotService slotService, AppointmentService appointments, Clock clock) {
         this.jdbc = jdbc;
         this.json = json;
         this.messenger = messenger;
         this.routing = routing;
         this.leadBranch = leadBranch;
+        this.hours = hours;
+        this.slotService = slotService;
+        this.appointments = appointments;
+        this.clock = clock;
     }
 
     // ===== Entry points =====
@@ -126,6 +169,14 @@ public class FlowEngine {
             // The step was removed by an edit since the run reached it
             end(run, "ROUTED", "flow_changed", now);
             routeLead(run.dealId(), now);
+            return true;
+        }
+        if (MORE_TIMES.equals(replyId) && "slots".equals(node.config().path("source").asText())) {
+            // "More times": the same question again, one page on
+            event(run, "REPLY", node.key(), payload("replyId", replyId, "page", "next"));
+            saveVar(run, "page", String.valueOf(page(run) + 1));
+            jdbc.update("UPDATE flow_run SET reprompt_count = 0 WHERE id = ?", run.id());
+            advance(run, flow, nodes, node.key(), now, true);
             return true;
         }
         Option picked = replyId == null ? null : options(node, run).stream()
@@ -190,6 +241,16 @@ public class FlowEngine {
         }
     }
 
+    /**
+     * Whether the new-lead flow this lead would start checks business hours itself (a condition on business.open), so
+     * the inbound processor leaves the after-hours reply to it.
+     */
+    public boolean handlesAfterHours(UUID dealId) {
+        return newLeadFlow(dealId).map(f -> Boolean.TRUE.equals(jdbc.queryForObject(
+                "SELECT EXISTS (SELECT 1 FROM flow_node WHERE flow_id = ? AND node_type = 'condition' AND config->>'subject' = 'business.open')",
+                Boolean.class, f.id()))).orElse(false);
+    }
+
     /** Whether this contact is in a flow now */
     public boolean inFlow(UUID contactId) {
         return !activeRuns("contact_id = ?", contactId).isEmpty();
@@ -215,14 +276,14 @@ public class FlowEngine {
                 switch (node.type()) {
                     case "start" -> key = c.path("next").asText(null);
                     case "send_message" -> {
-                        String body = fill(FlowLogic.text(c.path("text")), run);
+                        String body = fill(FlowLogic.text(c.path("text")), run, now);
                         String metaId = messenger.sendText(run.contactId(), body);
                         record(run, "text", body, metaId, now);
                         event(run, "SENT", node.key(), Map.of());
                         key = c.path("next").asText(null);
                     }
                     case "send_buttons" -> {
-                        String body = fill(FlowLogic.text(c.path("text")), run);
+                        String body = fill(FlowLogic.text(c.path("text")), run, now);
                         List<Map<String, String>> buttons = options(node, run).stream()
                                 .map(o -> button(o.replyId(), FlowLogic.truncate(o.title(), BUTTON_TITLE_MAX))).toList();
                         String metaId = messenger.sendButtons(run.contactId(), body, buttons);
@@ -246,7 +307,7 @@ public class FlowEngine {
                             key = rows.get(0).next();
                             continue;
                         }
-                        String body = fill(FlowLogic.text(c.path("text")), run);
+                        String body = fill(FlowLogic.text(c.path("text")), run, now);
                         String label = FlowLogic.text(c.path("button_label"));
                         List<Map<String, String>> list = rows.stream()
                                 .map(o -> button(o.replyId(), FlowLogic.truncate(o.title(), ROW_TITLE_MAX))).toList();
@@ -256,12 +317,28 @@ public class FlowEngine {
                     }
                     case "condition" -> {
                         boolean yes = FlowLogic.compare(c.path("operator").asText("equals"),
-                                subject(run, c.path("subject").asText("")), c.path("value").asText(null));
+                                subject(run, c.path("subject").asText(""), now), c.path("value").asText(null));
                         key = yes ? c.path("true_next").asText(null) : c.path("false_next").asText(null);
                     }
                     case "set_field" -> {
                         save(run, c.path("field").asText(""), c.hasNonNull("value") ? c.path("value").asText() : null, now);
                         key = c.path("next").asText(null);
+                    }
+                    case "book_appointment" -> {
+                        String failed = book(run, now);
+                        if (failed == null) {
+                            key = c.path("next").asText(null);
+                        } else if (c.hasNonNull("fail_next") && ("SLOT_TAKEN".equals(failed) || "not_a_slot".equals(failed))) {
+                            key = c.path("fail_next").asText();
+                        } else {
+                            // Anything else (no doctor, already booked): a rep takes it from here
+                            end(run, "ROUTED", "booking_failed", now);
+                            routeLead(run.dealId(), now);
+                            return Outcome.ROUTED;
+                        }
+                    }
+                    case "start_flow" -> {
+                        return handOver(run, c.path("flow").asText(null), node.key(), now, routeOnFailure);
                     }
                     case "route" -> {
                         event(run, "ROUTED", node.key(), Map.of());
@@ -315,9 +392,11 @@ public class FlowEngine {
             case "products" -> jdbc.query("SELECT code, label FROM skill WHERE type = 'PRODUCT' ORDER BY code LIMIT ?",
                     (rs, i) -> new Option("prod:" + rs.getString("code"), rs.getString("label"), rs.getString("code"), next), MAX_LIST_ROWS);
             case "doctors" -> jdbc.query("SELECT d.id, d.name FROM doctor d JOIN deals x ON x.id = ? "
-                            + "WHERE d.active AND " + DOCTOR_OF_PRODUCT + " AND d.branch_id = x.branch_id ORDER BY d.name LIMIT ?",
+                            + "WHERE d.active AND " + DOCTOR_FOR_LEAD + " AND d.branch_id = x.branch_id ORDER BY d.name LIMIT ?",
                     (rs, i) -> new Option("doc:" + rs.getString("id"), rs.getString("name"), rs.getString("id"), next),
                     run.dealId(), MAX_LIST_ROWS);
+            case "days" -> dayOptions(run, next);
+            case "slots" -> slotOptions(run, next);
             case "branches" -> leadBranch.activeBranches().stream().limit(MAX_LIST_ROWS)
                     .map(b -> new Option("branch:" + b.get("id"), String.valueOf(b.get("name")), String.valueOf(b.get("id")), next))
                     .toList();
@@ -360,20 +439,35 @@ public class FlowEngine {
             case "products" -> "prod:";
             case "doctors" -> "doc:";
             case "branches" -> "branch:";
+            case "days" -> "day:";
+            case "slots" -> "slot:";
             default -> null;
         };
     }
 
-    /** Saves an answer on the contact or the lead: contact.language, lead.product, lead.doctor, lead.branch */
+    /** Saves an answer on the contact or the lead: contact.language, lead.product, lead.quantity, lead.doctor, lead.branch */
     private void save(Run run, String field, String value, Instant now) {
         Timestamp at = Timestamp.from(now);
+        if (field.startsWith("vars.")) {
+            // A value the flow keeps for later steps (the chosen day and time)
+            saveVar(run, field.substring("vars.".length()), value);
+            event(run, "SAVED", null, payload("field", field, "value", value));
+            return;
+        }
         switch (field) {
             case "contact.language" -> jdbc.update("UPDATE contacts SET language = ?, updated_at = ? WHERE id = ?",
                     "other".equals(value) ? null : value, at, run.contactId());
             case "lead.product" -> jdbc.update("UPDATE deals SET product = ?, updated_at = ? WHERE id = ?", value, at, run.dealId());
+            // 1 to 9999 (ck_deals_quantity): anything else is left out, since a violation would abort the whole message
+            case "lead.quantity" -> {
+                Integer quantity = quantityOf(value);
+                if (quantity != null) {
+                    jdbc.update("UPDATE deals SET quantity = ?, updated_at = ? WHERE id = ?", quantity, at, run.dealId());
+                }
+            }
             // Only an active doctor of the lead's product at the lead's branch is accepted; anything else leaves the lead without one
             case "lead.doctor" -> jdbc.update("UPDATE deals SET doctor_id = (SELECT d.id FROM doctor d JOIN deals x ON x.id = ? "
-                    + "WHERE d.id = CAST(? AS uuid) AND d.active AND " + DOCTOR_OF_PRODUCT + " AND d.branch_id = x.branch_id), "
+                    + "WHERE d.id = CAST(? AS uuid) AND d.active AND " + DOCTOR_FOR_LEAD + " AND d.branch_id = x.branch_id), "
                     + "updated_at = ? WHERE id = ?",
                     run.dealId(), uuidOrNull(value), at, run.dealId());
             case "lead.branch" -> {
@@ -391,9 +485,19 @@ public class FlowEngine {
         event(run, "SAVED", null, payload("field", field, "value", value));
     }
 
+    private static Integer quantityOf(String value) {
+        try {
+            int q = Integer.parseInt(value == null ? "" : value.trim());
+            return q >= 1 && q <= 9999 ? q : null;
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
     /** A value a condition step compares */
-    private String subject(Run run, String subject) {
+    private String subject(Run run, String subject, Instant now) {
         return switch (subject) {
+            case "business.open" -> String.valueOf(hours.isOpen(now));
             case "contact.language" -> contactLanguage(run.contactId());
             case "lead.product" -> one("SELECT product FROM deals WHERE id = ?", run.dealId());
             case "lead.doctor" -> one("SELECT doctor_id::text FROM deals WHERE id = ?", run.dealId());
@@ -405,16 +509,182 @@ public class FlowEngine {
         };
     }
 
-    /** Fills {{contact.firstName}} and {{lead.product}} in a text */
-    private String fill(String text, Run run) {
+    // ===== Hand-over to another flow =====
+
+    /**
+     * Ends this run and starts the target flow's run for the same lead. The target must be ACTIVE, another flow, and this run
+     * must not itself come from a hand-over. Otherwise the lead goes to a rep, never left without an owner.
+     */
+    private Outcome handOver(Run run, String target, String stepKey, Instant now, boolean routeOnFailure) {
+        String id = uuidOrNull(target);
+        String problem = null;
+        Flow next = null;
+        if (id == null) {
+            problem = "no_flow";
+        } else if (id.equals(run.flowId().toString())) {
+            problem = "same_flow";
+        } else if (var(run, "handed_from") != null) {
+            problem = "already_handed_over";
+        } else {
+            next = jdbc.query("SELECT id, version, entry_node_key, fallback_policy::text AS policy FROM flow WHERE id = CAST(? AS uuid) AND status = 'ACTIVE'",
+                    (rs, i) -> new Flow(rs.getObject("id", UUID.class), rs.getInt("version"), rs.getString("entry_node_key"),
+                            Policy.of(tree(rs.getString("policy")))), id).stream().findFirst().orElse(null);
+            if (next == null || next.entryKey() == null) {
+                problem = "flow_unavailable";
+            }
+        }
+        if (problem != null) {
+            event(run, "ERROR", stepKey, Map.of("error", problem));
+            end(run, "ROUTED", problem, now);
+            routeLead(run.dealId(), now);
+            return Outcome.ROUTED;
+        }
+        event(run, "HANDED_OVER", stepKey, Map.of("toFlow", id));
+        end(run, "COMPLETED", "handed_over", now);
+        UUID runId = jdbc.queryForObject("INSERT INTO flow_run (tenant_id, flow_id, flow_version, contact_id, deal_id, current_node_key, vars, "
+                        + "started_at, last_advanced_at) VALUES (?, ?, ?, ?, ?, ?, CAST(? AS jsonb), ?, ?) RETURNING id", UUID.class,
+                tenant(), next.id(), next.version(), run.contactId(), run.dealId(), next.entryKey(),
+                write(Map.of("handed_from", run.flowId().toString())), Timestamp.from(now), Timestamp.from(now));
+        jdbc.update("UPDATE flow SET run_count = run_count + 1, last_run_at = ? WHERE id = ?", Timestamp.from(now), next.id());
+        Run started = new Run(runId, next.id(), run.contactId(), run.dealId(), next.entryKey(), 0);
+        event(started, "STARTED", next.entryKey(), Map.of("flowVersion", next.version(), "handedFrom", run.flowId().toString()));
+        return advance(started, next, nodes(next.id()), next.entryKey(), now, routeOnFailure);
+    }
+
+    // ===== Booking =====
+
+    /** The doctor the lead has chosen (or was given), or null */
+    private UUID leadDoctor(Run run) {
+        List<UUID> rows = jdbc.query("SELECT doctor_id FROM deals WHERE id = ?", (rs, i) -> rs.getObject("doctor_id", UUID.class), run.dealId());
+        return rows.isEmpty() ? null : rows.get(0);
+    }
+
+    /** The next days with free times for the lead's doctor, up to 10 rows: "Wed 9 Dec · 4 free". No doctor: no rows. */
+    private List<Option> dayOptions(Run run, String next) {
+        UUID doctor = leadDoctor(run);
+        if (doctor == null) {
+            return List.of();
+        }
+        LocalDate today = LocalDate.now(clock.withZone(BusinessHours.ZONE));
+        return slotService.free(doctor, today, today.plusDays(DAYS_AHEAD)).countByDay().entrySet().stream()
+                .filter(e -> e.getValue() > 0).limit(MAX_LIST_ROWS)
+                .map(e -> new Option("day:" + e.getKey(), DAY_TITLE.format(e.getKey()) + " · " + e.getValue() + " free",
+                        e.getKey().toString(), next))
+                .toList();
+    }
+
+    /**
+     * The free times of the chosen day (vars.day), 9 to a page and a "More times" row when more follow. The row for a time
+     * is slot:<epoch seconds>, and that is the value kept.
+     */
+    private List<Option> slotOptions(Run run, String next) {
+        UUID doctor = leadDoctor(run);
+        String day = var(run, "day");
+        if (doctor == null || day == null) {
+            return List.of();
+        }
+        LocalDate date;
+        try {
+            date = LocalDate.parse(day);
+        } catch (RuntimeException e) {
+            return List.of();
+        }
+        List<SlotMath.Slot> free = slotService.free(doctor, date, date).slots();
+        int from = Math.min(page(run) * SLOTS_PER_PAGE, free.size());
+        List<Option> out = new ArrayList<>();
+        for (SlotMath.Slot slot : free.subList(from, Math.min(from + SLOTS_PER_PAGE, free.size()))) {
+            long at = slot.startAt().getEpochSecond();
+            out.add(new Option("slot:" + at, TIME_TITLE.format(slot.startAt().atZone(BusinessHours.ZONE)), String.valueOf(at), next));
+        }
+        if (from + SLOTS_PER_PAGE < free.size()) {
+            out.add(new Option(MORE_TIMES, "More times", null, null));
+        }
+        return out;
+    }
+
+    /**
+     * Books the time kept in vars.slot. Returns null when it is booked, otherwise the reason code (SLOT_TAKEN and
+     * not_a_slot mean "ask for another time"). The booking is real: an appointment for the lead's doctor, shown in
+     * Appointments and on the lead.
+     */
+    private String book(Run run, Instant now) {
+        String slot = var(run, "slot");
+        try {
+            Instant start = Instant.ofEpochSecond(Long.parseLong(slot));
+            UUID id = appointments.bookForCustomer(run.dealId(), start);
+            event(run, "BOOKED", null, payload("appointmentId", id.toString(), "startAt", start.toString()));
+            return null;
+        } catch (ApiException e) {
+            event(run, "BOOKING_FAILED", null, payload("code", e.code(), "message", e.getMessage()));
+            return e.code();
+        } catch (NumberFormatException e) {
+            event(run, "BOOKING_FAILED", null, payload("code", "no_slot", "message", "No time was chosen"));
+            return "no_slot";
+        }
+    }
+
+    /** A value kept for later steps in this run */
+    private String var(Run run, String key) {
+        List<String> rows = jdbc.queryForList("SELECT vars ->> ? FROM flow_run WHERE id = ?", String.class, key, run.id());
+        return rows.isEmpty() ? null : rows.get(0);
+    }
+
+    private int page(Run run) {
+        try {
+            String p = var(run, "page");
+            return p == null ? 0 : Math.max(0, Integer.parseInt(p));
+        } catch (NumberFormatException e) {
+            return 0;
+        }
+    }
+
+    /** Keeps a value for later steps. Choosing another day starts its times at the first page. */
+    private void saveVar(Run run, String key, String value) {
+        if (!key.matches("[a-z0-9_]{1,30}")) {
+            log.warn("Flow tried to keep a value under a bad name {}", key);
+            return;
+        }
+        jdbc.update("UPDATE flow_run SET vars = jsonb_set(vars, ARRAY[?], to_jsonb(CAST(? AS text)), true) WHERE id = ?", key, value, run.id());
+        if ("day".equals(key)) {
+            jdbc.update("UPDATE flow_run SET vars = vars - 'page' WHERE id = ?", run.id());
+        }
+    }
+
+    /**
+     * Fills {{contact.firstName}}, {{lead.product}}, {{business.hours}} (the tenant's hours in words) and
+     * {{business.opening}} (the next opening after now), {{appointment.datetime}} and {{appointment.doctor}} (the lead's booked time) in a text
+     */
+    private String fill(String text, Run run, Instant now) {
         if (text == null || !text.contains("{{")) {
             return text;
         }
-        String name = one("SELECT name FROM contacts WHERE id = ?", run.contactId());
-        String first = name == null || name.isBlank() ? "" : name.trim().split("\\s+")[0];
-        String product = one("SELECT COALESCE(s.label, d.product) FROM deals d LEFT JOIN skill s ON s.code = d.product AND s.type = 'PRODUCT' "
-                + "WHERE d.id = ?", run.dealId());
-        return text.replace("{{contact.firstName}}", first).replace("{{lead.product}}", product == null ? "" : product);
+        String out = text;
+        if (out.contains("{{contact.firstName}}")) {
+            String name = one("SELECT name FROM contacts WHERE id = ?", run.contactId());
+            String first = name == null || name.isBlank() ? "" : name.trim().split("\\s+")[0];
+            out = out.replace("{{contact.firstName}}", first);
+        }
+        if (out.contains("{{lead.quantity}}")) {
+            String quantity = one("SELECT quantity::text FROM deals WHERE id = ?", run.dealId());
+            out = out.replace("{{lead.quantity}}", quantity == null ? "" : quantity);
+        }
+        if (out.contains("{{lead.product}}")) {
+            String product = one("SELECT COALESCE(s.label, d.product) FROM deals d LEFT JOIN skill s ON s.code = d.product AND s.type = 'PRODUCT' "
+                    + "WHERE d.id = ?", run.dealId());
+            out = out.replace("{{lead.product}}", product == null ? "" : product);
+        }
+        if (out.contains("{{appointment.")) {
+            List<Map<String, Object>> booked = jdbc.queryForList("SELECT a.start_at, d.name FROM appointment a JOIN doctor d ON d.id = a.doctor_id "
+                    + "WHERE a.deal_id = ? AND a.status IN ('BOOKED','CONFIRMED') ORDER BY a.created_at DESC LIMIT 1", run.dealId());
+            String when = booked.isEmpty() ? "" : TemplateService.appointmentDateTime(((Timestamp) booked.get(0).get("start_at")).toInstant());
+            String doctor = booked.isEmpty() ? "" : String.valueOf(booked.get(0).get("name"));
+            out = out.replace("{{appointment.datetime}}", when).replace("{{appointment.doctor}}", doctor);
+        }
+        if (out.contains("{{business.")) {
+            BusinessHours.Week week = hours.week();
+            out = out.replace("{{business.hours}}", week.describe()).replace("{{business.opening}}", week.describeOpening(now));
+        }
+        return out;
     }
 
     // ===== Storage =====

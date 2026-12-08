@@ -69,6 +69,11 @@ public class BotService {
      * Starts the bot for a new lead. Returns false when the first question could not be sent, and the caller should route
      * the lead at once.
      */
+    /** Whether flows answer new leads and this lead's flow sends the after-hours reply itself (a condition on business.open) */
+    public boolean flowHandlesAfterHours(UUID dealId) {
+        return flowSettings.useFlows() && flows.handlesAfterHours(dealId);
+    }
+
     public boolean start(UUID contactId, UUID dealId, UUID conversationId, Instant now) {
         if (flowSettings.useFlows()) {
             // Plan 16: the active new-lead flow ("Lead intake") asks instead of the fixed questions below

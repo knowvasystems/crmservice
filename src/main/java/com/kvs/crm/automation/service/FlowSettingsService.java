@@ -110,7 +110,15 @@ public class FlowSettingsService {
      */
     Map<String, ObjectNode> leadIntakeNodes(BotSettingsService.Texts texts) {
         Map<String, ObjectNode> nodes = new LinkedHashMap<>();
-        nodes.put("start", node("start").put("next", "ask_language"));
+        nodes.put("start", node("start").put("next", "is_open"));
+
+        // Outside business hours, the customer is first told when the business opens (the Bot page's after-hours text,
+        // with its {hours} and {opening} written as the flow's fields), then asked the questions as usual
+        nodes.put("is_open", node("condition").put("subject", "business.open").put("operator", "equals").put("value", "true")
+                .put("true_next", "ask_language").put("false_next", "after_hours_text"));
+        ObjectNode afterHours = node("send_message").put("next", "ask_language");
+        afterHours.put("text", flowAfterHoursText(texts.afterHoursText()));
+        nodes.put("after_hours_text", afterHours);
 
         ObjectNode language = node("send_buttons").put("save_to", "contact.language");
         language.put("text", texts.languageQuestion());
@@ -146,6 +154,11 @@ public class FlowSettingsService {
 
         nodes.put("route", node("route"));
         return nodes;
+    }
+
+    /** The Bot page's after-hours text with its {hours} and {opening} as the flow's {{business.hours}} and {{business.opening}} */
+    static String flowAfterHoursText(String botText) {
+        return botText.replace("{hours}", "{{business.hours}}").replace("{opening}", "{{business.opening}}");
     }
 
     private Map<String, Object> describe() {

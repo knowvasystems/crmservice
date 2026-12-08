@@ -43,8 +43,11 @@ public class FlowService {
     static final int RUNS_PAGE_MAX = 100;
     static final int RUNS_PAGE_DEFAULT = 50;
     static final Set<String> TRIGGERS = Set.of("NEW_LEAD", "KEYWORD", "MANUAL", "TEMPLATE_REPLY");
-    /** The triggers the engine can start a run from today: a new lead only (keywords and tap-ins come with Phase 2) */
-    static final Set<String> ACTIVATABLE_TRIGGERS = Set.of("NEW_LEAD");
+    /**
+     * The triggers that can be turned on today: a new lead, and MANUAL (a flow another flow hands over to, by its
+     * start_flow step). Keywords and tap-ins come with Phase 2.
+     */
+    static final Set<String> ACTIVATABLE_TRIGGERS = Set.of("NEW_LEAD", "MANUAL");
     static final Set<String> STARTERS = Set.of("blank", "lead_intake");
     static final Set<String> RUN_STATUSES = Set.of("ACTIVE", "COMPLETED", "ROUTED", "TIMED_OUT", "TAKEN_OVER", "FAILED");
     static final Pattern KEY = Pattern.compile("^[a-z0-9_]{1,40}$");
@@ -280,7 +283,7 @@ public class FlowService {
             return detail(row);
         }
         if (!ACTIVATABLE_TRIGGERS.contains(row.triggerType())) {
-            throw ApiException.badRequest("trigger_not_supported", "Only new-lead flows can be activated for now");
+            throw ApiException.badRequest("trigger_not_supported", "Only new-lead flows and flows handed over to can be activated for now");
         }
         FlowDetail current = detail(row);
         if (!current.canActivate()) {

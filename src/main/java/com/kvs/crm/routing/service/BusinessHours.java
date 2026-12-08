@@ -112,6 +112,11 @@ public class BusinessHours {
             throw new IllegalStateException("No business day found in the next 8 days");
         }
 
+        /** The next opening after now in words, for the after-hours reply: "Mon 8 Dec, 10:00 AM" (IST) */
+        public String describeOpening(Instant now) {
+            return DateTimeFormatter.ofPattern("EEE d MMM, h:mm a", Locale.ENGLISH).format(nextOpening(now).atZone(ZONE));
+        }
+
         public Instant slaDeadline(Instant now) {
             return (isOpen(now) ? now : nextOpening(now)).plus(FIRST_REPLY_SLA);
         }

@@ -340,7 +340,7 @@ CREATE TABLE IF NOT EXISTS flow_node (
     flow_id     uuid  NOT NULL REFERENCES flow(id) ON DELETE CASCADE,
     node_key    text  NOT NULL CHECK (node_key ~ '^[a-z0-9_]{1,40}$'),
     node_type   text  NOT NULL CHECK (node_type IN ('start', 'send_message', 'send_buttons', 'send_list', 'condition',
-                                                   'set_field', 'route', 'end')),
+                                                   'set_field', 'book_appointment', 'start_flow', 'route', 'end')),
     config      jsonb NOT NULL DEFAULT '{}',
     position_x  int   NOT NULL DEFAULT 0,   -- for the canvas (plan 16, Phase 4)
     position_y  int   NOT NULL DEFAULT 0,
