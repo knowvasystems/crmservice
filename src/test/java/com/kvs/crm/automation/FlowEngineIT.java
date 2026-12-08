@@ -465,22 +465,45 @@ class FlowEngineIT {
         verify(whatsapp, never()).sendList(anyString(), anyString(), eq("How many?"), anyString(), anyList());
     }
 
+    /** A flow that only hands the customer on to another */
+    private UUID relayFlow(String name, UUID to) {
+        UUID flow = jdbc.queryForObject("INSERT INTO " + SCHEMA + ".flow (tenant_id, name, status, trigger_type, entry_node_key, fallback_policy) "
+                + "VALUES (?, ?, 'ACTIVE', 'MANUAL', 'start', CAST('{}' AS jsonb)) RETURNING id", UUID.class, TENANT, name);
+        node(flow, "start", "start", "{\"next\":\"pass\"}");
+        node(flow, "pass", "start_flow", "{\"flow\":\"" + to + "\"}");
+        return flow;
+    }
+
     @Test
-    void aFlowThatWasHandedOverToCannotHandOverAgain() {
-        // The sale flow itself hands over to a third flow: that second hand-over is refused and the lead goes to a rep
-        UUID third = saleFlow("ACTIVE");
-        UUID second = jdbc.queryForObject("INSERT INTO " + SCHEMA + ".flow (tenant_id, name, status, trigger_type, entry_node_key, fallback_policy) "
-                + "VALUES (?, 'Second test flow', 'ACTIVE', 'MANUAL', 'start', CAST('{}' AS jsonb)) RETURNING id", UUID.class, TENANT);
-        node(second, "start", "start", "{\"next\":\"again\"}");
-        node(second, "again", "start_flow", "{\"flow\":\"" + third + "\"}");
-        handOverFlow(second, "ACTIVE");
+    void aHandOverCanFollowAnotherOutsideHoursToLeadIntakeToSale() {
+        // Three flows in a row, as 1.Outside Workhour → 2.Lead intake → Product sale: two hand-overs, and the customer ends in the last
+        UUID sale = saleFlow("ACTIVE");
+        UUID middle = relayFlow("Second test flow", sale);
+        handOverFlow(middle, "ACTIVE");
         TenantContext.runAs(TENANT, () -> flows.startNewLead(contact, deal, conversation, NOW));
 
         TenantContext.runAs(TENANT, () -> flows.onCustomerReply(contact, "buy", NOW));
 
-        assertThat(runStatuses()).containsExactlyInAnyOrder("Hand-over test flow:COMPLETED", "Second test flow:ROUTED");
-        assertThat(jdbc.queryForObject("SELECT end_reason FROM " + SCHEMA + ".flow_run r JOIN " + SCHEMA + ".flow f ON f.id = r.flow_id "
-                + "WHERE r.contact_id = ? AND f.name = 'Second test flow'", String.class, contact)).isEqualTo("already_handed_over");
+        assertThat(runStatuses()).containsExactlyInAnyOrder("Hand-over test flow:COMPLETED", "Second test flow:COMPLETED", "Sale test flow:ACTIVE");
+        verify(whatsapp).sendList(anyString(), anyString(), eq("How many?"), anyString(), anyList());
+    }
+
+    @Test
+    void twoFlowsHandingToEachOtherStopAfterThreeHandOversAndTheLeadGoesToARep() {
+        UUID a = jdbc.queryForObject("INSERT INTO " + SCHEMA + ".flow (tenant_id, name, status, trigger_type, entry_node_key, fallback_policy) "
+                + "VALUES (?, 'Flow A', 'ACTIVE', 'MANUAL', 'start', CAST('{}' AS jsonb)) RETURNING id", UUID.class, TENANT);
+        UUID b = relayFlow("Flow B", a);
+        node(a, "start", "start", "{\"next\":\"pass\"}");
+        node(a, "pass", "start_flow", "{\"flow\":\"" + b + "\"}");
+        handOverFlow(a, "ACTIVE");
+        TenantContext.runAs(TENANT, () -> flows.startNewLead(contact, deal, conversation, NOW));
+
+        TenantContext.runAs(TENANT, () -> flows.onCustomerReply(contact, "buy", NOW));
+
+        // Hand-over test → A → B → A, then the fourth is refused: the last run is routed with its reason
+        assertThat(runStatuses()).hasSize(4);
+        assertThat(jdbc.queryForList("SELECT end_reason FROM " + SCHEMA + ".flow_run WHERE contact_id = ? AND status = 'ROUTED'", String.class, contact))
+                .containsExactly("too_many_hand_overs");
         assertThat(owner()).isNotNull();
     }
 

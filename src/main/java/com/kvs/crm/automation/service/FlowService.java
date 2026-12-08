@@ -304,6 +304,13 @@ public class FlowService {
         access.requireAdmin(caller);
         Row row = loadRow(id);
         if ("ACTIVE".equals(row.status())) {
+            // An active flow that hands over to this one would fail every hand-over (flow_unavailable)
+            List<String> users = jdbc.queryForList("SELECT DISTINCT f.name FROM flow f JOIN flow_node n ON n.flow_id = f.id "
+                    + "WHERE f.status = 'ACTIVE' AND f.id <> ? AND n.node_type = 'start_flow' AND n.config->>'flow' = ? ORDER BY f.name",
+                    String.class, id, id.toString());
+            if (!users.isEmpty()) {
+                throw ApiException.conflict("flow_in_use", "Turn off the flow that hands over to this one first: " + String.join(", ", users));
+            }
             jdbc.update("UPDATE flow SET status = 'DRAFT', updated_by = ?, updated_at = ? WHERE id = ?",
                     caller.id(), Timestamp.from(clock.instant()), id);
         }
@@ -362,10 +369,36 @@ public class FlowService {
         List<Node> checkable = nodes.stream().map(n -> new Node(n.key(), n.type(), n.config())).toList();
         List<Issue> issues = new ArrayList<>(FlowValidator.validate(row.triggerType(), row.triggerConfig(), row.entryKey(), checkable));
         issues.addAll(keywordClashes(row));
+        issues.addAll(handOverTargets(row.id(), checkable));
         boolean canActivate = issues.stream().noneMatch(i -> "error".equals(i.severity()))
                 && !"ARCHIVED".equals(row.status());
         return new FlowDetail(row.id(), row.name(), row.description(), row.status(), row.triggerType(), row.triggerConfig(),
                 row.branchId(), row.entryKey(), row.version(), row.runCount(), nodes, issues, canActivate);
+    }
+
+    /**
+     * Each hand-over step must point at a flow that is on: the engine refuses a draft or archived target and routes the lead
+     * (flow_unavailable). Errors, so the flow cannot be turned on before the flows it hands over to.
+     */
+    private List<Issue> handOverTargets(UUID self, List<Node> nodes) {
+        List<Issue> out = new ArrayList<>();
+        for (Node n : nodes) {
+            if (!"start_flow".equals(n.type()) || n.config() == null) {
+                continue;
+            }
+            String target = n.config().path("flow").asText("");
+            if (!target.matches("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}") || target.equalsIgnoreCase(self.toString())) {
+                continue; // no_flow is the validator's; a hand-over to itself fails at run time as same_flow
+            }
+            List<Map<String, Object>> rows = jdbc.queryForList("SELECT name, status FROM flow WHERE id = CAST(? AS uuid)", target);
+            if (rows.isEmpty() || "ARCHIVED".equals(rows.get(0).get("status"))) {
+                out.add(new Issue("error", n.key(), "target_gone", "The flow this step hands over to no longer exists"));
+            } else if (!"ACTIVE".equals(rows.get(0).get("status"))) {
+                out.add(new Issue("error", n.key(), "target_off",
+                        "This step hands over to \"" + rows.get(0).get("name") + "\", which is off. Turn it on first"));
+            }
+        }
+        return out;
     }
 
     /** A keyword trigger may not share a keyword with another active flow */

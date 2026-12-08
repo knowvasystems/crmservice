@@ -44,8 +44,9 @@ import java.util.UUID;
  * doctors or branches), condition, set_field, route, end. Edges are node keys in each step's config.
  *
  * Hand-over: start_flow ends this run (COMPLETED, "handed_over") and starts a run of another ACTIVE flow for the same lead, so a
- * flow can be split (Lead intake hands a buyer to Product sale). The new run's vars hold handed_from, which stops a chain of
- * hand-overs. A target that is missing, not active, the same flow or reached by a hand-over already routes the lead to a rep.
+ * flow can be split (an outside-hours flow hands to Lead intake, which hands a buyer to Product sale). The new run's vars hold
+ * handed_from and hops, and a chain stops after MAX_HAND_OVERS so two flows can never hand over to each other for ever. A target
+ * that is missing, not active, the same flow, or one hand-over too many routes the lead to a rep.
  *
  * Booking (docs/plans/08, Phase 4, built in flows): the lists "days" and "slots" offer the lead's doctor's free days and times
  * (the chosen day and time are kept in the run's vars, as vars.day and vars.slot, with vars.page for "More times"), and
@@ -77,6 +78,8 @@ public class FlowEngine {
     /** A list holds 10 rows: with more times than fit, 9 show and the 10th row is "More times" */
     static final int SLOTS_PER_PAGE = MAX_LIST_ROWS - 1;
     static final int DAYS_AHEAD = 14;
+    /** Hand-overs one customer can go through in a row (outside hours → Lead intake → Product sale is two) */
+    static final int MAX_HAND_OVERS = 3;
     static final String MORE_TIMES = "more:";
     static final DateTimeFormatter DAY_TITLE = DateTimeFormatter.ofPattern("EEE d MMM", Locale.ENGLISH);
     static final DateTimeFormatter TIME_TITLE = DateTimeFormatter.ofPattern("h:mm a", Locale.ENGLISH);
@@ -523,8 +526,8 @@ public class FlowEngine {
             problem = "no_flow";
         } else if (id.equals(run.flowId().toString())) {
             problem = "same_flow";
-        } else if (var(run, "handed_from") != null) {
-            problem = "already_handed_over";
+        } else if (hops(run) >= MAX_HAND_OVERS) {
+            problem = "too_many_hand_overs";
         } else {
             next = jdbc.query("SELECT id, version, entry_node_key, fallback_policy::text AS policy FROM flow WHERE id = CAST(? AS uuid) AND status = 'ACTIVE'",
                     (rs, i) -> new Flow(rs.getObject("id", UUID.class), rs.getInt("version"), rs.getString("entry_node_key"),
@@ -544,7 +547,7 @@ public class FlowEngine {
         UUID runId = jdbc.queryForObject("INSERT INTO flow_run (tenant_id, flow_id, flow_version, contact_id, deal_id, current_node_key, vars, "
                         + "started_at, last_advanced_at) VALUES (?, ?, ?, ?, ?, ?, CAST(? AS jsonb), ?, ?) RETURNING id", UUID.class,
                 tenant(), next.id(), next.version(), run.contactId(), run.dealId(), next.entryKey(),
-                write(Map.of("handed_from", run.flowId().toString())), Timestamp.from(now), Timestamp.from(now));
+                write(Map.of("handed_from", run.flowId().toString(), "hops", String.valueOf(hops(run) + 1))), Timestamp.from(now), Timestamp.from(now));
         jdbc.update("UPDATE flow SET run_count = run_count + 1, last_run_at = ? WHERE id = ?", Timestamp.from(now), next.id());
         Run started = new Run(runId, next.id(), run.contactId(), run.dealId(), next.entryKey(), 0);
         event(started, "STARTED", next.entryKey(), Map.of("flowVersion", next.version(), "handedFrom", run.flowId().toString()));
@@ -627,6 +630,16 @@ public class FlowEngine {
     private String var(Run run, String key) {
         List<String> rows = jdbc.queryForList("SELECT vars ->> ? FROM flow_run WHERE id = ?", String.class, key, run.id());
         return rows.isEmpty() ? null : rows.get(0);
+    }
+
+    /** How many hand-overs led to this run */
+    private int hops(Run run) {
+        try {
+            String h = var(run, "hops");
+            return h == null ? 0 : Integer.parseInt(h);
+        } catch (NumberFormatException e) {
+            return 0;
+        }
     }
 
     private int page(Run run) {

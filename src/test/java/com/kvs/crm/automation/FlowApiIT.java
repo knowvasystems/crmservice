@@ -173,6 +173,61 @@ class FlowApiIT {
     }
 
     @Test
+    void aDraftCanBecomeAHandOverFlowAndThenRunsBesideTheActiveNewLeadFlow() {
+        // "1.Outside" answers new leads and hands over to "2.Lead intake", which therefore cannot also be a new-lead flow
+        FlowDetail first = leadIntake();
+        asTenant(() -> flows.activate(ADMIN, first.id()));
+        FlowDetail second = leadIntake();
+        assertThatThrownBy(() -> asTenant(() -> flows.activate(ADMIN, second.id())))
+                .isInstanceOf(ApiException.class)
+                .satisfies(e -> assertThat(((ApiException) e).code()).isEqualTo("lead_flow_taken"));
+
+        FlowBody asHandOver = new FlowBody(second.name(), second.description(), "MANUAL", second.triggerConfig(), null,
+                second.entryNodeKey(), second.nodes().stream().map(n -> new NodeBody(n.key(), n.type(), n.config(), n.x(), n.y())).toList());
+        FlowDetail saved = asTenant(() -> flows.save(ADMIN, second.id(), asHandOver));
+        assertThat(saved.triggerType()).isEqualTo("MANUAL");
+        assertThat(asTenant(() -> flows.activate(ADMIN, second.id())).status()).isEqualTo("ACTIVE");
+        // The new-lead flow is still the one that answers
+        assertThat(asTenant(() -> flows.get(ADMIN, first.id())).status()).isEqualTo("ACTIVE");
+    }
+
+    @Test
+    void aHandOverNeedsItsTargetOnAndKeepsItOn() {
+        // The target: a handed-over flow, still a draft
+        FlowDetail target = asTenant(() -> flows.create(ADMIN, new CreateBody("Questions", "blank", "MANUAL", null)));
+        asTenant(() -> flows.save(ADMIN, target.id(), new FlowBody(target.name(), null, "MANUAL", json.createObjectNode(), null, "start",
+                List.of(new NodeBody("start", "start", json.createObjectNode().put("next", "route"), 0, 0),
+                        new NodeBody("route", "route", json.createObjectNode(), 0, 100)))));
+        // The flow that hands over to it
+        FlowDetail source = asTenant(() -> flows.create(ADMIN, new CreateBody("Outside hours", "blank", "MANUAL", null)));
+        FlowDetail saved = asTenant(() -> flows.save(ADMIN, source.id(), new FlowBody(source.name(), null, "MANUAL", json.createObjectNode(), null, "start",
+                List.of(new NodeBody("start", "start", json.createObjectNode().put("next", "hand"), 0, 0),
+                        new NodeBody("hand", "start_flow", json.createObjectNode().put("flow", target.id().toString()), 0, 100)))));
+
+        // Target off: an error on the hand-over step, and the flow cannot be turned on
+        assertThat(saved.issues()).anySatisfy(i -> {
+            assertThat(i.code()).isEqualTo("target_off");
+            assertThat(i.nodeKey()).isEqualTo("hand");
+        });
+        assertThatThrownBy(() -> asTenant(() -> flows.activate(ADMIN, source.id())))
+                .isInstanceOf(ApiException.class)
+                .satisfies(e -> assertThat(((ApiException) e).code()).isEqualTo("flow_invalid"));
+
+        // Target on first, then the flow that hands over
+        asTenant(() -> flows.activate(ADMIN, target.id()));
+        assertThat(asTenant(() -> flows.get(ADMIN, source.id())).issues()).noneMatch(i -> i.code().startsWith("target_"));
+        asTenant(() -> flows.activate(ADMIN, source.id()));
+
+        // The target cannot be turned off while an active flow hands over to it
+        assertThatThrownBy(() -> asTenant(() -> flows.deactivate(ADMIN, target.id())))
+                .isInstanceOf(ApiException.class)
+                .satisfies(e -> assertThat(((ApiException) e).code()).isEqualTo("flow_in_use"));
+        // Turned off in the right order, both go
+        asTenant(() -> flows.deactivate(ADMIN, source.id()));
+        assertThat(asTenant(() -> flows.deactivate(ADMIN, target.id())).status()).isEqualTo("DRAFT");
+    }
+
+    @Test
     void aStarterThatDoesNotExistYetIsRefused() {
         assertThatThrownBy(() -> asTenant(() -> flows.create(ADMIN, new CreateBody("Booking", "booking", "MANUAL", null))))
                 .isInstanceOf(ApiException.class)
