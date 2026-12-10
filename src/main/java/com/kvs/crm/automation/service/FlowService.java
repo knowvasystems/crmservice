@@ -188,7 +188,7 @@ public class FlowService {
                 "doctors", jdbc.queryForList("SELECT id, name, speciality, branch_id AS \"branchId\" FROM doctor WHERE active ORDER BY name"),
                 "branches", jdbc.queryForList("SELECT id, name FROM branch WHERE active ORDER BY created_at"),
                 "templates", jdbc.queryForList("SELECT id, name, language, body, variables::text AS variables FROM whatsapp_template "
-                        + "WHERE status = 'APPROVED' AND enabled ORDER BY name"));
+                        + "WHERE status = 'APPROVED' AND enabled AND category <> 'AUTHENTICATION' ORDER BY name"));
     }
 
     // ===== Writing =====
