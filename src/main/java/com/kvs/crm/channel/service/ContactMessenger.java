@@ -56,10 +56,18 @@ public class ContactMessenger {
      * It never counts as the rep's first response.
      */
     public void recordBotMessage(UUID conversationId, String contentType, String body, String metaMessageId, Instant now) {
+        recordBotMessage(conversationId, contentType, body, metaMessageId, null, now);
+    }
+
+    /**
+     * Stores a message the bot or a flow sent. templateName: the approved template it was, or null for a free-form message
+     * (template sends are counted by name: the pop-up's most used, the daily call-permission limit).
+     */
+    public void recordBotMessage(UUID conversationId, String contentType, String body, String metaMessageId, String templateName, Instant now) {
         String tenant = TenantContext.current().orElseThrow(() -> new IllegalStateException("No tenant in context"));
         Timestamp at = Timestamp.from(now);
-        jdbc.update("INSERT INTO messages (tenant_id, conversation_id, sender_type, content_type, content_text, message_id, status, created_at) "
-                + "VALUES (?, ?, 'bot', ?, ?, ?, 'sent', ?)", tenant, conversationId, contentType, body, metaMessageId, at);
+        jdbc.update("INSERT INTO messages (tenant_id, conversation_id, sender_type, content_type, content_text, message_id, status, created_at, template_name) "
+                + "VALUES (?, ?, 'bot', ?, ?, ?, 'sent', ?, ?)", tenant, conversationId, contentType, body, metaMessageId, at, templateName);
         jdbc.update("UPDATE conversations SET last_message_text = ?, last_message_at = ?, updated_at = ? WHERE id = ?",
                 body, at, at, conversationId);
     }
@@ -86,7 +94,7 @@ public class ContactMessenger {
     public String sendTextRecorded(UUID contactId, String body, Instant now) {
         Target target = target(contactId);
         String metaId = whatsapp.sendText(target.phoneNumberId(), target.to(), body);
-        recordIfConversation(target, "text", body, metaId, now);
+        recordIfConversation(target, "text", body, metaId, null, now);
         return metaId;
     }
 
@@ -100,17 +108,22 @@ public class ContactMessenger {
         return waba == null ? Optional.empty() : templates.approvedNamed(waba, name, "en");
     }
 
+    /** The WhatsApp Business Account of the number the contact's messages go from, or null when it has none saved */
+    public String wabaOf(UUID contactId) {
+        return templates.wabaOf(target(contactId).phoneNumberId());
+    }
+
     /** Sends an approved template and stores its text in the contact's conversation. shownText is what the customer reads. */
     public String sendTemplateRecorded(UUID contactId, TemplateService.Template template, List<String> params, String shownText, Instant now) {
         Target target = target(contactId);
         String metaId = whatsapp.sendTemplate(target.phoneNumberId(), target.to(), template.name(), template.language(), params);
-        recordIfConversation(target, "template", shownText, metaId, now);
+        recordIfConversation(target, "template", shownText, metaId, template.name(), now);
         return metaId;
     }
 
-    private void recordIfConversation(Target target, String contentType, String body, String metaId, Instant now) {
+    private void recordIfConversation(Target target, String contentType, String body, String metaId, String templateName, Instant now) {
         if (target.conversationId() != null) {
-            recordBotMessage(target.conversationId(), contentType, body, metaId, now);
+            recordBotMessage(target.conversationId(), contentType, body, metaId, templateName, now);
         }
     }
 

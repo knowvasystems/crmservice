@@ -120,6 +120,23 @@ class FlowApiIT {
     }
 
     @Test
+    void aRepReadsOnlyTheFlowsThatAreOn() {
+        UserRef rep = new UserRef(RAVI, "REP");
+        FlowDetail draft = leadIntake();
+        FlowDetail on = asTenant(() -> flows.activate(ADMIN, leadIntake().id()));
+
+        assertThat(asTenant(() -> flows.list(rep))).extracting(f -> f.id()).containsExactly(on.id());
+        assertThat(asTenant(() -> flows.list(MANAGER_USER))).extracting(f -> f.id()).contains(on.id(), draft.id());
+        assertThat(asTenant(() -> flows.get(rep, on.id())).nodes()).isNotEmpty();
+        assertThatThrownBy(() -> asTenant(() -> flows.get(rep, draft.id())))
+                .isInstanceOf(ApiException.class)
+                .satisfies(e -> assertThat(((ApiException) e).code()).isEqualTo("not_found"));
+        // Reading is all: runs and changes stay closed to reps
+        assertThatThrownBy(() -> asTenant(() -> flows.runs(rep, on.id(), null, 0, 10))).isInstanceOf(ApiException.class);
+        assertThatThrownBy(() -> asTenant(() -> flows.deactivate(rep, on.id()))).isInstanceOf(ApiException.class);
+    }
+
+    @Test
     void aDeletedDraftIsGone() {
         FlowDetail flow = leadIntake();
         assertThat(asTenant(() -> flows.delete(ADMIN, flow.id())).result()).isEqualTo("deleted");
@@ -228,8 +245,8 @@ class FlowApiIT {
     }
 
     @Test
-    void aStarterThatDoesNotExistYetIsRefused() {
-        assertThatThrownBy(() -> asTenant(() -> flows.create(ADMIN, new CreateBody("Booking", "booking", "MANUAL", null))))
+    void aStarterThatDoesNotExistIsRefused() {
+        assertThatThrownBy(() -> asTenant(() -> flows.create(ADMIN, new CreateBody("Survey", "survey", "MANUAL", null))))
                 .isInstanceOf(ApiException.class)
                 .satisfies(e -> assertThat(((ApiException) e).code()).isEqualTo("starter_unavailable"));
     }

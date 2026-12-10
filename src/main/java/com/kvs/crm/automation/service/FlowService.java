@@ -44,11 +44,13 @@ public class FlowService {
     static final int RUNS_PAGE_DEFAULT = 50;
     static final Set<String> TRIGGERS = Set.of("NEW_LEAD", "KEYWORD", "MANUAL", "TEMPLATE_REPLY");
     /**
-     * The triggers that can be turned on today: a new lead, and MANUAL (a flow another flow hands over to, by its
-     * start_flow step). Keywords and tap-ins come with Phase 2.
+     * The triggers that can be turned on today: a new lead, MANUAL (a flow another flow hands over to, by its start_flow
+     * step, or a rep starts from a lead) and TEMPLATE_REPLY (a tap on a template's quick-reply button). Keywords come later.
      */
-    static final Set<String> ACTIVATABLE_TRIGGERS = Set.of("NEW_LEAD", "MANUAL");
-    static final Set<String> STARTERS = Set.of("blank", "lead_intake");
+    static final Set<String> ACTIVATABLE_TRIGGERS = Set.of("NEW_LEAD", "MANUAL", "TEMPLATE_REPLY");
+    static final Set<String> STARTERS = Set.of("blank", "lead_intake", "booking", "call_permission");
+    /** A call-permission answer can take a while: ask again once, and wait 10 minutes */
+    static final String CALL_POLICY = "{\"onUnknownReply\":\"REPROMPT\",\"maxReprompts\":1,\"timeoutMinutes\":10,\"onExhaust\":\"ROUTE\"}";
     static final Set<String> RUN_STATUSES = Set.of("ACTIVE", "COMPLETED", "ROUTED", "TIMED_OUT", "TAKEN_OVER", "FAILED");
     static final Pattern KEY = Pattern.compile("^[a-z0-9_]{1,40}$");
     /** Same as the Lead intake flow: a reply that matches nothing routes the lead at once, silence for 2 minutes too */
@@ -105,9 +107,11 @@ public class FlowService {
     private final FlowSettingsService flowSettings;
     private final ObjectMapper json;
     private final Clock clock;
+    private final FlowEngine engine;
 
     public FlowService(JdbcTemplate jdbc, LeadAccess access, BotSettingsService botSettings, FlowSettingsService flowSettings,
-                       ObjectMapper json, Clock clock) {
+                       ObjectMapper json, Clock clock, FlowEngine engine) {
+        this.engine = engine;
         this.jdbc = jdbc;
         this.access = access;
         this.botSettings = botSettings;
@@ -118,21 +122,26 @@ public class FlowService {
 
     // ===== Reading =====
 
+    /** Every flow but archived ones for managers and admins; a rep sees only the flows that are on (read only) */
     public List<FlowSummary> list(UserRef caller) {
-        access.requireManager(caller);
+        String only = caller.isManager() ? "" : "AND f.status = 'ACTIVE' ";
         Timestamp since = Timestamp.from(clock.instant().minus(Duration.ofDays(30)));
         return jdbc.query("SELECT f.id, f.name, f.description, f.status, f.trigger_type, f.branch_id, f.version, f.run_count, "
                         + "f.last_run_at, f.updated_at, (SELECT count(*) FROM flow_run r WHERE r.flow_id = f.id AND r.started_at >= ?) AS runs "
-                        + "FROM flow f WHERE f.status <> 'ARCHIVED' ORDER BY f.status = 'ACTIVE' DESC, f.updated_at DESC",
+                        + "FROM flow f WHERE f.status <> 'ARCHIVED' " + only + "ORDER BY f.status = 'ACTIVE' DESC, f.updated_at DESC",
                 (rs, i) -> new FlowSummary(rs.getObject("id", UUID.class), rs.getString("name"), rs.getString("description"),
                         rs.getString("status"), rs.getString("trigger_type"), rs.getObject("branch_id", UUID.class),
                         rs.getInt("version"), rs.getInt("run_count"), instant(rs, "last_run_at"), instant(rs, "updated_at"),
                         rs.getInt("runs")), since);
     }
 
+    /** One flow with its steps. A rep may read a flow only while it is on, to watch how it works */
     public FlowDetail get(UserRef caller, UUID id) {
-        access.requireManager(caller);
-        return detail(loadRow(id));
+        Row row = loadRow(id);
+        if (!caller.isManager() && !"ACTIVE".equals(row.status())) {
+            throw ApiException.notFound();
+        }
+        return detail(row);
     }
 
     /** Runs of one flow, newest first, optionally one status. Paged. */
@@ -200,7 +209,12 @@ public class FlowService {
         }
         UUID branch = body == null ? null : body.branchId();
         checkBranch(branch);
-        String name = "lead_intake".equals(starter) ? FlowSettingsService.LEAD_INTAKE : "New flow";
+        String name = switch (starter) {
+            case "lead_intake" -> FlowSettingsService.LEAD_INTAKE;
+            case "booking" -> "Booking";
+            case "call_permission" -> "Call permission";
+            default -> "New flow";
+        };
         if (body != null && body.name() != null && !body.name().isBlank()) {
             name = body.name();
         }
@@ -212,7 +226,7 @@ public class FlowService {
                         + "entry_node_key, fallback_policy, created_by, updated_by, created_at, updated_at) "
                         + "VALUES (?, ?, ?, 'DRAFT', ?, '{}'::jsonb, ?, 'start', CAST(? AS jsonb), ?, ?, ?, ?) RETURNING id",
                 UUID.class, tenant(), name, null, trigger, branch,
-                "lead_intake".equals(starter) ? ROUTE_POLICY : DEFAULT_POLICY, by, by,
+                "lead_intake".equals(starter) ? ROUTE_POLICY : "call_permission".equals(starter) ? CALL_POLICY : DEFAULT_POLICY, by, by,
                 Timestamp.from(now), Timestamp.from(now));
 
         Map<String, ObjectNode> nodes = new java.util.LinkedHashMap<>();
@@ -220,6 +234,10 @@ public class FlowService {
             for (Map.Entry<String, ObjectNode> e : flowSettings.leadIntakeNodes(botSettings.current()).entrySet()) {
                 nodes.put(e.getKey(), e.getValue());
             }
+        } else if ("booking".equals(starter)) {
+            nodes.putAll(bookingNodes());
+        } else if ("call_permission".equals(starter)) {
+            nodes.putAll(callPermissionNodes());
         } else {
             nodes.put("start", json.createObjectNode().put("type", "start").put("next", "route"));
             nodes.put("route", json.createObjectNode().put("type", "route"));
@@ -283,7 +301,7 @@ public class FlowService {
             return detail(row);
         }
         if (!ACTIVATABLE_TRIGGERS.contains(row.triggerType())) {
-            throw ApiException.badRequest("trigger_not_supported", "Only new-lead flows and flows handed over to can be activated for now");
+            throw ApiException.badRequest("trigger_not_supported", "Keyword flows can't be turned on yet");
         }
         FlowDetail current = detail(row);
         if (!current.canActivate()) {
@@ -369,6 +387,7 @@ public class FlowService {
         List<Node> checkable = nodes.stream().map(n -> new Node(n.key(), n.type(), n.config())).toList();
         List<Issue> issues = new ArrayList<>(FlowValidator.validate(row.triggerType(), row.triggerConfig(), row.entryKey(), checkable));
         issues.addAll(keywordClashes(row));
+        issues.addAll(buttonClashes(row));
         issues.addAll(handOverTargets(row.id(), checkable));
         boolean canActivate = issues.stream().noneMatch(i -> "error".equals(i.severity()))
                 && !"ARCHIVED".equals(row.status());
@@ -398,6 +417,111 @@ public class FlowService {
                         "This step hands over to \"" + rows.get(0).get("name") + "\", which is off. Turn it on first"));
             }
         }
+        return out;
+    }
+
+    /**
+     * A template-reply flow may not start on a button another active template-reply flow of the same branch (or of every
+     * branch) starts on: a tap must start one flow
+     */
+    private List<Issue> buttonClashes(Row row) {
+        if (!"TEMPLATE_REPLY".equals(row.triggerType())) {
+            return List.of();
+        }
+        Set<String> mine = FlowLogic.tapButtons(row.triggerConfig());
+        List<Issue> out = new ArrayList<>();
+        for (Map<String, Object> other : jdbc.queryForList("SELECT name, trigger_config::text AS tc FROM flow WHERE status = 'ACTIVE' "
+                + "AND trigger_type = 'TEMPLATE_REPLY' AND id <> ? AND (branch_id IS NULL OR CAST(? AS uuid) IS NULL OR branch_id = ?)",
+                row.id(), row.branchId(), row.branchId())) {
+            for (String b : FlowLogic.tapButtons(tree((String) other.get("tc")))) {
+                if (mine.contains(b)) {
+                    out.add(new Issue("error", null, "button_in_use",
+                            "The button \"" + b + "\" already starts the active flow \"" + other.get("name") + "\""));
+                }
+            }
+        }
+        return out;
+    }
+
+    /** The Booking starter: doctor, day, time, book, confirmation; a taken time asks the day again; no free time goes to a rep */
+    private Map<String, ObjectNode> bookingNodes() {
+        Map<String, ObjectNode> n = new java.util.LinkedHashMap<>();
+        n.put("start", step("start").put("next", "ask_doctor"));
+        n.put("ask_doctor", step("send_list").put("source", "doctors").put("save_to", "lead.doctor").put("when_one", "pick")
+                .put("text", "Which doctor would you like to see?").put("button_label", "Choose")
+                .put("next", "ask_day").put("empty_next", "no_slots"));
+        n.put("ask_day", step("send_list").put("source", "days").put("save_to", "vars.day")
+                .put("text", "Which day would you like to visit?").put("button_label", "Choose")
+                .put("next", "ask_slot").put("empty_next", "no_slots"));
+        n.put("ask_slot", step("send_list").put("source", "slots").put("save_to", "vars.slot")
+                .put("text", "Which time suits you?").put("button_label", "Choose").put("next", "book"));
+        n.put("book", step("book_appointment").put("next", "confirm").put("fail_next", "slot_taken"));
+        n.put("confirm", step("send_message").put("next", "route")
+                .put("text", "Your appointment with {{appointment.doctor}} is booked for {{appointment.datetime}}. Please arrive 10 minutes early."));
+        n.put("slot_taken", step("send_message").put("next", "ask_day")
+                .put("text", "Sorry, that time was just taken. Please choose another day and time."));
+        n.put("no_slots", step("send_message").put("next", "route")
+                .put("text", "We could not find a free time right now. Our team will contact you to fix your appointment."));
+        n.put("route", step("route"));
+        return n;
+    }
+
+    /** The Call permission starter: ask to call, wait for the answer; either way a rep follows (Allow also gives the owner a call task) */
+    private Map<String, ObjectNode> callPermissionNodes() {
+        Map<String, ObjectNode> n = new java.util.LinkedHashMap<>();
+        n.put("start", step("start").put("next", "ask_call"));
+        n.put("ask_call", step("ask_call_permission").put("next", "wait_call")
+                .put("text", "May we call you on WhatsApp? It is the quickest way to answer your questions."));
+        n.put("wait_call", step("wait_call_permission").put("accept_next", "thanks").put("reject_next", "no_call"));
+        n.put("thanks", step("send_message").put("next", "route").put("text", "Thank you. Our team will call you shortly."));
+        n.put("no_call", step("send_message").put("next", "route").put("text", "No problem. We will keep talking here on WhatsApp."));
+        n.put("route", step("route"));
+        return n;
+    }
+
+    private ObjectNode step(String type) {
+        return json.createObjectNode().put("type", type);
+    }
+
+    // ===== A rep starts a flow =====
+
+    /** The flows a rep can start for this lead: ACTIVE MANUAL flows of every branch or the lead's branch */
+    public List<Map<String, Object>> startable(UserRef caller, UUID dealId) {
+        access.requireView(caller, dealId);
+        return jdbc.queryForList("SELECT id, name, description FROM flow WHERE status = 'ACTIVE' AND trigger_type = 'MANUAL' "
+                + "AND (branch_id IS NULL OR branch_id = (SELECT branch_id FROM deals WHERE id = ?)) ORDER BY name", dealId);
+    }
+
+    /**
+     * A rep (the lead's owner, or a manager) starts an ACTIVE MANUAL flow for an open lead. Its first messages are free-form,
+     * so the customer must have written in the last 24 hours. The customer's current run ends (TAKEN_OVER).
+     */
+    @Transactional
+    public Map<String, Object> startForLead(UserRef caller, UUID dealId, UUID flowId) {
+        access.requireView(caller, dealId);
+        if (flowId == null) {
+            throw ApiException.badRequest("no_flow", "Choose the flow to start");
+        }
+        List<Map<String, Object>> lead = jdbc.queryForList("SELECT status, branch_id FROM deals WHERE id = ?", dealId);
+        if (lead.isEmpty()) {
+            throw ApiException.notFound();
+        }
+        if (!"open".equals(lead.get(0).get("status"))) {
+            throw ApiException.conflict("lead_closed", "The lead is closed");
+        }
+        Row row = loadRow(flowId);
+        if (!"ACTIVE".equals(row.status()) || !"MANUAL".equals(row.triggerType())
+                || (row.branchId() != null && !row.branchId().equals(lead.get(0).get("branch_id")))) {
+            throw ApiException.badRequest("flow_not_startable", "Only an active flow that starts when handed over can be started from a lead");
+        }
+        Instant now = clock.instant();
+        if (!engine.windowOpen(dealId, now)) {
+            throw ApiException.conflict("window_closed", "The customer has not written in the last 24 hours, so a flow can't start. Send a template first.");
+        }
+        UUID runId = engine.startForLead(flowId, dealId, caller.id(), now);
+        Map<String, Object> out = new java.util.HashMap<>();
+        out.put("runId", runId);
+        out.put("status", runId == null ? null : jdbc.queryForObject("SELECT status FROM flow_run WHERE id = ?", String.class, runId));
         return out;
     }
 

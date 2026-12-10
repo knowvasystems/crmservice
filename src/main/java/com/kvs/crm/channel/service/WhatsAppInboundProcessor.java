@@ -11,6 +11,7 @@ import com.kvs.crm.inbox.repo.MessageRepository;
 import com.kvs.crm.inbox.service.ConversationService;
 import com.kvs.crm.automation.service.BotService;
 import com.kvs.crm.automation.service.BotSettingsService;
+import com.kvs.crm.automation.service.FlowEngine;
 import com.kvs.crm.notification.service.LiveEvent;
 import org.springframework.context.ApplicationEventPublisher;
 import com.kvs.crm.routing.service.BusinessHours;
@@ -153,7 +154,7 @@ public class WhatsAppInboundProcessor {
             // A lead that is already open: a reply during a bot session goes to the bot; otherwise nothing happens here.
             // The bot may move the conversation to another branch with plain SQL, so write the entity first.
             conversationRepository.flush();
-            bot.onCustomerReply(contact.getId(), content.replyId(), at);
+            bot.onCustomerReply(contact.getId(), content.replyId(), "text".equals(content.type()) ? content.text() : null, at);
         }
         notifyOwner(contact.getId(), conversation.getId());
     }
@@ -265,8 +266,10 @@ public class WhatsAppInboundProcessor {
                     String text = field(message.path("button"), "text");
                     // NFC, so a Devanagari label compares equal whatever codepoints Meta's copy uses
                     String answer = text == null ? null : java.text.Normalizer.normalize(text.trim(), java.text.Normalizer.Form.NFC);
+                    // Any other button: its text, so a template-reply flow can start on it (FlowEngine.startFromTemplateTap)
                     String replyId = CONSENT_YES.equals(answer) ? CONSENT_PREFIX + "yes"
-                            : CONSENT_NO.equals(answer) ? CONSENT_PREFIX + "no" : null;
+                            : CONSENT_NO.equals(answer) ? CONSENT_PREFIX + "no"
+                            : answer == null || answer.isEmpty() ? null : FlowEngine.TEMPLATE_BUTTON + answer;
                     return new Content("interactive", text, null, null, replyId);
                 }
                 case "image":

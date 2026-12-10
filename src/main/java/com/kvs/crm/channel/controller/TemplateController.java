@@ -60,6 +60,12 @@ public class TemplateController {
     }
 
     /** Which template each system message (booking, password recovery, call consent, missed call) uses, for this tenant. Managers read. */
+    /** What reps can send (the rep Templates page, read only). Any signed-in user. */
+    @GetMapping("/available")
+    public List<TemplateService.Available> available(Principal principal) {
+        return templates.available(currentUser.require(principal));
+    }
+
     @GetMapping("/bindings")
     public List<TemplateBindings.Binding> bindings(Principal principal) {
         return bindings.list(currentUser.require(principal));
@@ -103,6 +109,28 @@ public class TemplateController {
     @PutMapping("/{id}/enabled")
     public Template enabled(@PathVariable UUID id, @RequestBody EnabledBody body, Principal principal) {
         return templates.enable(currentUser.require(principal), id, body.enabled());
+    }
+
+    /** The header picture of an image-header template: a JPG or PNG of up to 5 MB, as multipart "file" (plan 14) */
+    @PostMapping(value = "/{id}/image", consumes = org.springframework.http.MediaType.MULTIPART_FORM_DATA_VALUE)
+    public Template setImage(@PathVariable UUID id, @org.springframework.web.bind.annotation.RequestParam("file")
+                             org.springframework.web.multipart.MultipartFile file, Principal principal) throws java.io.IOException {
+        return templates.setImage(currentUser.require(principal), id, file.getOriginalFilename(), file.getBytes());
+    }
+
+    @DeleteMapping("/{id}/image")
+    public Template removeImage(@PathVariable UUID id, Principal principal) {
+        return templates.removeImage(currentUser.require(principal), id);
+    }
+
+    /** The picture itself, for the editor's preview (read with the bearer token, so it is not a plain img link) */
+    @GetMapping("/{id}/image")
+    public ResponseEntity<byte[]> image(@PathVariable UUID id, Principal principal) {
+        var image = templates.image(currentUser.require(principal), id);
+        return ResponseEntity.ok()
+                .contentType(org.springframework.http.MediaType.parseMediaType(image.contentType()))
+                .header("Cache-Control", "private, no-store")
+                .body(image.bytes());
     }
 
     @DeleteMapping("/{id}")

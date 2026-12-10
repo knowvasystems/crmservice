@@ -16,10 +16,12 @@ public class WhatsAppClient {
     private final WhatsAppApiProperties props;
     private final ChannelSettings settings;
     private final RestClient rest;
+    private final TemplateImages images;
 
-    public WhatsAppClient(WhatsAppApiProperties props, ChannelSettings settings) {
+    public WhatsAppClient(WhatsAppApiProperties props, ChannelSettings settings, TemplateImages images) {
         this.props = props;
         this.settings = settings;
+        this.images = images;
         SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
         factory.setConnectTimeout(5000);
         factory.setReadTimeout(10000);
@@ -83,10 +85,19 @@ public class WhatsAppClient {
         Map<String, Object> template = new java.util.HashMap<>();
         template.put("name", name);
         template.put("language", Map.of("code", language));
+        List<Map<String, Object>> components = new java.util.ArrayList<>();
+        // An image header carries its picture on every send (plan 14): Meta's media id for this number
+        String imageId = images == null ? null : images.headerMediaId(phoneNumberId, name, language);
+        if (imageId != null) {
+            components.add(Map.of("type", "header", "parameters", List.of(Map.of("type", "image", "image", Map.of("id", imageId)))));
+        }
         if (!params.isEmpty()) {
-            template.put("components", List.of(Map.of(
+            components.add(Map.of(
                     "type", "body",
-                    "parameters", params.stream().map(p -> Map.of("type", "text", "text", p)).toList())));
+                    "parameters", params.stream().map(p -> Map.of("type", "text", "text", p)).toList()));
+        }
+        if (!components.isEmpty()) {
+            template.put("components", components);
         }
         return send(phoneNumberId, Map.of(
                 "messaging_product", "whatsapp",

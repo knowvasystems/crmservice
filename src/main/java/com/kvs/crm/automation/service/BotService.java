@@ -103,7 +103,15 @@ public class BotService {
 
     /** A customer reply during an open bot session. replyId is the button or list row they picked, or null for free text. */
     public void onCustomerReply(UUID contactId, String replyId, Instant now) {
-        if (flows.onCustomerReply(contactId, replyId, now)) {
+        onCustomerReply(contactId, replyId, null, now);
+    }
+
+    /**
+     * A customer reply: replyId is the button or row tapped (or null), text is what they typed when the message is a plain
+     * text (or null). A flow's collect_input step reads the text; the bot reads only taps.
+     */
+    public void onCustomerReply(UUID contactId, String replyId, String text, Instant now) {
+        if (flows.onCustomerReply(contactId, replyId, text, now)) {
             return; // the contact is in a flow (plan 16), whichever engine is switched on now
         }
         Session session = openSession(contactId).orElse(null);

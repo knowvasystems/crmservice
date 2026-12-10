@@ -42,6 +42,8 @@ class TemplateServiceIT {
     void setUp() {
         jdbc.update("DELETE FROM " + SCHEMA + ".whatsapp_template");
         com.kvs.crm.routing.RoutingFixtures.tenantNumber(jdbc, "1472233762638906", true);
+        // Another test's number may be left as the default: templates belong to the default number's account
+        jdbc.update("UPDATE " + SCHEMA + ".whatsapp_config SET is_default = (phone_number_id = '1472233762638906')");
     }
 
     @Test

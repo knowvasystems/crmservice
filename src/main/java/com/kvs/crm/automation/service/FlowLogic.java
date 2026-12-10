@@ -106,4 +106,24 @@ public final class FlowLogic {
     private static String upper(String s) {
         return s == null ? "" : s.toUpperCase(Locale.ROOT);
     }
+
+    /** A template button's text as a TEMPLATE_REPLY trigger compares it: trimmed, NFC, lower case. Null is empty. */
+    public static String tapText(String text) {
+        return text == null ? "" : java.text.Normalizer.normalize(text.trim(), java.text.Normalizer.Form.NFC).toLowerCase(Locale.ROOT);
+    }
+
+    /** The button texts a TEMPLATE_REPLY flow starts on (trigger_config.buttons), as tapText compares them */
+    public static java.util.Set<String> tapButtons(JsonNode config) {
+        java.util.Set<String> out = new java.util.HashSet<>();
+        JsonNode list = config == null ? null : config.path("buttons");
+        if (list != null && list.isArray()) {
+            for (JsonNode b : list) {
+                String t = tapText(b.asText(""));
+                if (!t.isEmpty()) {
+                    out.add(t);
+                }
+            }
+        }
+        return out;
+    }
 }

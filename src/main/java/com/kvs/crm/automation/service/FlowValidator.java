@@ -31,9 +31,12 @@ public final class FlowValidator {
     static final String ERROR = "error";
     static final String WARNING = "warning";
 
-    static final Set<String> TYPES = Set.of("start", "send_message", "send_buttons", "send_list", "condition", "set_field", "book_appointment", "start_flow", "route", "end");
+    static final Set<String> TYPES = Set.of("start", "send_message", "send_buttons", "send_list", "collect_input", "condition", "set_field", "book_appointment",
+            "ask_call_permission", "wait_call_permission", "send_template", "start_flow", "route", "end");
     /** Steps that wait for the customer; a loop must pass through one of them */
-    static final Set<String> WAITING = Set.of("send_buttons", "send_list");
+    static final Set<String> WAITING = Set.of("send_buttons", "send_list", "collect_input", "wait_call_permission");
+    /** The languages a send_template step can pick (the tenant's templates are English or Hindi) */
+    static final Set<String> TEMPLATE_LANGUAGES = Set.of("en", "hi");
     static final Set<String> SUBJECTS = Set.of("contact.language", "lead.product", "lead.doctor", "count.doctors", "count.branches",
             "business.open");
     static final Set<String> OPERATORS = Set.of("equals", "not_equals", "present", "absent", "gte");
@@ -116,6 +119,9 @@ public final class FlowValidator {
                 }
             }
         }
+        if ("TEMPLATE_REPLY".equals(triggerType) && FlowLogic.tapButtons(triggerConfig).isEmpty()) {
+            out.add(new Issue(ERROR, null, "no_buttons", "Add the template button text that starts the flow"));
+        }
         if ("KEYWORD".equals(triggerType)) {
             JsonNode keywords = triggerConfig == null ? null : triggerConfig.path("keywords");
             if (keywords == null || !keywords.isArray() || keywords.isEmpty()) {
@@ -133,7 +139,11 @@ public final class FlowValidator {
             return t;
         }
         switch (n.type() == null ? "" : n.type()) {
-            case "start", "send_message", "set_field" -> t.add(ref(c, "next"));
+            case "start", "send_message", "set_field", "collect_input", "ask_call_permission", "send_template" -> t.add(ref(c, "next"));
+            case "wait_call_permission" -> {
+                t.add(ref(c, "accept_next"));
+                t.add(ref(c, "reject_next"));
+            }
             case "book_appointment" -> {
                 t.add(ref(c, "next"));
                 if (c.hasNonNull("fail_next")) {
@@ -181,7 +191,7 @@ public final class FlowValidator {
         if (c == null) {
             return;
         }
-        if (type.equals("send_message") || type.equals("send_buttons") || type.equals("send_list")) {
+        if (type.equals("send_message") || type.equals("send_buttons") || type.equals("send_list") || type.equals("collect_input")) {
             checkText(key, c.get("text"), "text_missing", "The message text is empty", out);
         }
         switch (type) {
@@ -214,6 +224,29 @@ public final class FlowValidator {
                 String target = c.path("flow").asText("");
                 if (!target.matches("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")) {
                     out.add(new Issue(ERROR, key, "no_flow", "Pick the flow to hand the customer over to"));
+                }
+            }
+            case "ask_call_permission" -> checkText(key, c.get("text"), "text_missing", "The question is empty", out);
+            case "send_template" -> {
+                if (c.path("template").asText("").isBlank()) {
+                    out.add(new Issue(ERROR, key, "no_template", "Pick the approved template to send"));
+                }
+                if (!TEMPLATE_LANGUAGES.contains(c.path("language").asText("en"))) {
+                    out.add(new Issue(ERROR, key, "bad_language", "The template language is English or Hindi"));
+                }
+            }
+            case "collect_input" -> {
+                String saveTo = c.path("save_to").asText("");
+                boolean var = saveTo.startsWith("vars.") && KEY.matcher(saveTo.substring("vars.".length())).matches()
+                        && saveTo.length() - "vars.".length() <= 30;
+                if (!FlowEngine.INPUT_MAX.containsKey(saveTo) && !var) {
+                    out.add(new Issue(ERROR, key, "bad_save_to", "Choose where the answer is saved: size, delivery address or a flow value"));
+                } else if (c.has("min_length")) {
+                    int min = c.path("min_length").asInt(-1);
+                    int max = var ? FlowEngine.INPUT_VAR_MAX : FlowEngine.INPUT_MAX.get(saveTo);
+                    if (!c.path("min_length").isInt() || min < 1 || min > max) {
+                        out.add(new Issue(ERROR, key, "bad_min_length", "The minimum length is 1 to " + max + " characters"));
+                    }
                 }
             }
             case "set_field" -> {

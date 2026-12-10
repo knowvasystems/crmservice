@@ -41,7 +41,12 @@ import java.util.UUID;
  * sender's advisory lock (WhatsAppInboundProcessor), so two messages from one customer are applied in order.
  *
  * Steps (flow_node.node_type): start, send_message, send_buttons, send_list (static rows, or rows from products,
- * doctors or branches), condition, set_field, route, end. Edges are node keys in each step's config.
+ * doctors or branches), collect_input, condition, set_field, route, end. Edges are node keys in each step's config.
+ *
+ * Typed answers (collect_input): the step sends its question and waits for a text message, which is trimmed, checked
+ * (min_length, and the field's own limit: lead.size 40, lead.address 300) and saved to save_to. A tap, a photo or a text
+ * that fails the check is an unknown reply (the flow's policy re-asks, then routes). The run events hold the field and the
+ * length of the text, never the text itself: an address is personal data.
  *
  * Hand-over: start_flow ends this run (COMPLETED, "handed_over") and starts a run of another ACTIVE flow for the same lead, so a
  * flow can be split (an outside-hours flow hands to Lead intake, which hands a buyer to Product sale). The new run's vars hold
@@ -51,6 +56,16 @@ import java.util.UUID;
  * Booking (docs/plans/08, Phase 4, built in flows): the lists "days" and "slots" offer the lead's doctor's free days and times
  * (the chosen day and time are kept in the run's vars, as vars.day and vars.slot, with vars.page for "More times"), and
  * book_appointment books the chosen time. {{appointment.datetime}} and {{appointment.doctor}} name the booking in a message.
+ *
+ * Calls and templates (Phase 3): ask_call_permission sends WhatsApp's "may we call you?" request inside the 24-hour window, and
+ * the approved call-permission template outside it; wait_call_permission waits for the answer (call_permission:accept or :reject)
+ * and follows accept_next or reject_next. On accept the lead gets an owner (it is routed if it has none) and the owner a CALLBACK
+ * task due now. send_template sends an approved template by name (config template, language), with its variables filled from the
+ * lead, and moves on: the only message that can go outside the window.
+ *
+ * Starts: a new lead (startNewLead), a tap on a template's quick-reply button by a contact with an open lead
+ * (startFromTemplateTap: an ACTIVE TEMPLATE_REPLY flow whose trigger_config.buttons holds the button's text), and a rep
+ * (startForLead: an ACTIVE MANUAL flow, inside the 24-hour window). Each replaces the contact's current run (TAKEN_OVER).
  *
  * Business hours: a condition on business.open ("true" while the tenant is open) and the text fields
  * {{business.hours}} and {{business.opening}} let a flow send the after-hours reply itself (the after_hours_text step of
@@ -85,6 +100,18 @@ public class FlowEngine {
     static final DateTimeFormatter TIME_TITLE = DateTimeFormatter.ofPattern("h:mm a", Locale.ENGLISH);
     static final int BUTTON_TITLE_MAX = 20;
     static final int ROW_TITLE_MAX = 24;
+    /** The reply ids WhatsAppInboundProcessor gives a call-permission answer and a tap on a template's quick-reply button */
+    static final String CALL_ACCEPT = "call_permission:accept";
+    static final String CALL_REJECT = "call_permission:reject";
+    public static final String TEMPLATE_BUTTON = "template_button:";
+    static final String DEFAULT_CALL_TEXT = "May we call you on WhatsApp?";
+    /** Meta's error when a business has asked one customer for call permission too often; a connected call resets it */
+    static final String META_CALL_LIMIT = "138009";
+    static final String CALL_LIMIT = "call_permission_limit";
+    /** The longest typed answer each field of collect_input keeps (LeadStageService.setOrder has the same limits) */
+    static final Map<String, Integer> INPUT_MAX = Map.of("lead.size", 40, "lead.address", 300);
+    /** The longest typed answer kept in a run variable (vars.<name>) */
+    static final int INPUT_VAR_MAX = 300;
 
     /** How a run ended up after advancing */
     enum Outcome { WAITING, ROUTED, COMPLETED, FAILED }
@@ -111,9 +138,10 @@ public class FlowEngine {
     private final SlotService slotService;
     private final AppointmentService appointments;
     private final Clock clock;
+    private final TemplateService templates;
 
     public FlowEngine(JdbcTemplate jdbc, ObjectMapper json, ContactMessenger messenger, RoutingEngine routing, LeadBranch leadBranch,
-                      BusinessHours hours, SlotService slotService, AppointmentService appointments, Clock clock) {
+                      BusinessHours hours, SlotService slotService, AppointmentService appointments, Clock clock, TemplateService templates) {
         this.jdbc = jdbc;
         this.json = json;
         this.messenger = messenger;
@@ -123,6 +151,7 @@ public class FlowEngine {
         this.slotService = slotService;
         this.appointments = appointments;
         this.clock = clock;
+        this.templates = templates;
     }
 
     // ===== Entry points =====
@@ -137,8 +166,70 @@ public class FlowEngine {
             return false;
         }
         // A new lead replaces whatever this customer was going through
+        Outcome outcome = startRun(flow, contactId, dealId, "new_lead", Map.of(), now, false);
+        return outcome != Outcome.FAILED;
+    }
+
+    /**
+     * A tap on a template's quick-reply button (its text) by a contact with an open lead: starts the ACTIVE TEMPLATE_REPLY flow
+     * that lists this button, the lead's branch's own first. Returns false when no flow takes it. A tap that opens a new lead
+     * gets the new-lead flow instead (WhatsAppInboundProcessor), so every new lead still reaches a rep.
+     */
+    public boolean startFromTemplateTap(UUID contactId, String buttonText, Instant now) {
+        String tapped = FlowLogic.tapText(buttonText);
+        if (tapped.isEmpty()) {
+            return false;
+        }
+        List<UUID> deals = jdbc.queryForList("SELECT id FROM deals WHERE contact_id = ? AND status = 'open' ORDER BY created_at DESC LIMIT 1",
+                UUID.class, contactId);
+        if (deals.isEmpty()) {
+            return false;
+        }
+        UUID dealId = deals.get(0);
+        for (Map<String, Object> row : jdbc.queryForList("SELECT id, trigger_config::text AS tc FROM flow WHERE status = 'ACTIVE' "
+                + "AND trigger_type = 'TEMPLATE_REPLY' AND (branch_id IS NULL OR branch_id = (SELECT branch_id FROM deals WHERE id = ?)) "
+                + "ORDER BY branch_id NULLS LAST, created_at", dealId)) {
+            if (FlowLogic.tapButtons(tree((String) row.get("tc"))).contains(tapped)) {
+                Flow flow = flow((UUID) row.get("id"));
+                if (flow.entryKey() == null) {
+                    return false;
+                }
+                startRun(flow, contactId, dealId, "template_reply", Map.of("tapped", buttonText.trim()), now, true);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * A rep starts an ACTIVE MANUAL flow for a lead (FlowService.startForLead checks access, the flow, the lead and the window).
+     * The customer's current run, if any, ends as TAKEN_OVER. Returns the new run's id, or null when another delivery started
+     * a run at the same moment.
+     */
+    public UUID startForLead(UUID flowId, UUID dealId, UUID startedBy, Instant now) {
+        UUID contactId = jdbc.queryForObject("SELECT contact_id FROM deals WHERE id = ?", UUID.class, dealId);
+        startRun(flow(flowId), contactId, dealId, "rep_started", Map.of("startedBy", startedBy.toString()), now, true);
+        List<UUID> runs = jdbc.queryForList("SELECT id FROM flow_run WHERE contact_id = ? AND status <> 'TAKEN_OVER' AND flow_id = ? "
+                + "ORDER BY started_at DESC LIMIT 1", UUID.class, contactId, flowId);
+        return runs.isEmpty() ? null : runs.get(0);
+    }
+
+    /** Whether the lead's conversation had a customer message in the last 24 hours (free-form messages are allowed) */
+    public boolean windowOpen(UUID dealId, Instant now) {
+        List<Timestamp> last = jdbc.queryForList("SELECT c.last_inbound_at FROM deals d JOIN conversations c ON c.id = d.conversation_id "
+                + "WHERE d.id = ?", Timestamp.class, dealId);
+        return !last.isEmpty() && last.get(0) != null && last.get(0).toInstant().isAfter(now.minus(Duration.ofHours(24)));
+    }
+
+    /**
+     * Starts a run of the flow for the lead, ending the contact's current run first (reason: why this run starts). The STARTED
+     * event holds the flow version, the reason and extra (who started it, which button). routeOnFailure: a failed first step
+     * routes the lead (a new lead leaves that to its caller).
+     */
+    private Outcome startRun(Flow flow, UUID contactId, UUID dealId, String reason, Map<String, String> extra, Instant now, boolean routeOnFailure) {
         for (Run old : activeRuns("contact_id = ?", contactId)) {
-            end(old, "TAKEN_OVER", "new_lead", now);
+            event(old, "TAKEN_OVER", old.currentKey(), Map.of("reason", reason));
+            end(old, "TAKEN_OVER", reason, now);
         }
         UUID runId;
         try {
@@ -147,13 +238,17 @@ public class FlowEngine {
                     tenant(), flow.id(), flow.version(), contactId, dealId, flow.entryKey(), Timestamp.from(now), Timestamp.from(now));
         } catch (DuplicateKeyException e) {
             // Another delivery started a run for this customer at the same moment: that one goes on
-            return true;
+            return Outcome.WAITING;
         }
         jdbc.update("UPDATE flow SET run_count = run_count + 1, last_run_at = ? WHERE id = ?", Timestamp.from(now), flow.id());
         Run run = new Run(runId, flow.id(), contactId, dealId, flow.entryKey(), 0);
-        event(run, "STARTED", flow.entryKey(), Map.of("flowVersion", flow.version()));
-        Outcome outcome = advance(run, flow, nodes(flow.id()), flow.entryKey(), now, false);
-        return outcome != Outcome.FAILED;
+        Map<String, Object> started = new HashMap<>(extra);
+        started.put("flowVersion", flow.version());
+        if (!"new_lead".equals(reason)) {
+            started.put("trigger", reason);
+        }
+        event(run, "STARTED", flow.entryKey(), started);
+        return advance(run, flow, nodes(flow.id()), flow.entryKey(), now, routeOnFailure);
     }
 
     /**
@@ -161,6 +256,18 @@ public class FlowEngine {
      * Returns false when the contact has no active run, so the caller can try the bot.
      */
     public boolean onCustomerReply(UUID contactId, String replyId, Instant now) {
+        return onCustomerReply(contactId, replyId, null, now);
+    }
+
+    /**
+     * A customer message for a contact in a flow: replyId is the button or row tapped (or null), text is the typed text of a
+     * plain text message (or null). Returns false when the contact has no active run, so the caller can try the bot.
+     */
+    public boolean onCustomerReply(UUID contactId, String replyId, String text, Instant now) {
+        if (replyId != null && replyId.startsWith(TEMPLATE_BUTTON)
+                && startFromTemplateTap(contactId, replyId.substring(TEMPLATE_BUTTON.length()), now)) {
+            return true; // the tap starts a template-reply flow, in place of the run the contact was in
+        }
         Run run = activeRuns("contact_id = ?", contactId).stream().findFirst().orElse(null);
         if (run == null) {
             return false;
@@ -182,6 +289,34 @@ public class FlowEngine {
             advance(run, flow, nodes, node.key(), now, true);
             return true;
         }
+        if ("wait_call_permission".equals(node.type())) {
+            boolean accept = CALL_ACCEPT.equals(replyId);
+            if (accept || CALL_REJECT.equals(replyId)) {
+                event(run, "REPLY", node.key(), Map.of("answer", accept ? "accept" : "reject"));
+                if (accept) {
+                    callbackTask(run, now);
+                }
+                jdbc.update("UPDATE flow_run SET reprompt_count = 0 WHERE id = ?", run.id());
+                advance(run, flow, nodes, node.config().path(accept ? "accept_next" : "reject_next").asText(null), now, true);
+                return true;
+            }
+            event(run, "REPLY", node.key(), payload("replyId", replyId, "matched", "false"));
+            return fallback(run, flow, nodes, node, now);
+        }
+        if ("collect_input".equals(node.type())) {
+            String answer = typedAnswer(node.config(), replyId, text);
+            if (answer != null) {
+                String field = node.config().path("save_to").asText("");
+                // The field and the length only: the text (an address) stays in the conversation, not in the run's log
+                event(run, "REPLY", node.key(), Map.of("field", field, "length", answer.length()));
+                save(run, field, answer, now, true);
+                jdbc.update("UPDATE flow_run SET reprompt_count = 0 WHERE id = ?", run.id());
+                advance(run, flow, nodes, node.config().path("next").asText(null), now, true);
+                return true;
+            }
+            event(run, "REPLY", node.key(), payload("typed", text != null && replyId == null, "matched", "false"));
+            return fallback(run, flow, nodes, node, now);
+        }
         Option picked = replyId == null ? null : options(node, run).stream()
                 .filter(o -> optionMatches(node, o, replyId)).findFirst().orElse(null);
         if (picked != null) {
@@ -196,6 +331,11 @@ public class FlowEngine {
             return true;
         }
         event(run, "REPLY", node.key(), payload("replyId", replyId, "matched", "false"));
+        return fallback(run, flow, nodes, node, now);
+    }
+
+    /** An answer the step did not understand: the flow's policy ignores it, asks again, ends the run or routes the lead */
+    private boolean fallback(Run run, Flow flow, Map<String, Node> nodes, Node node, Instant now) {
         Fallback action = FlowLogic.decide(flow.policy(), run.reprompts());
         event(run, "FALLBACK", node.key(), Map.of("action", action.name()));
         switch (action) {
@@ -317,6 +457,61 @@ public class FlowEngine {
                         String metaId = messenger.sendList(run.contactId(), body, label.isBlank() ? "Choose" : label, list);
                         record(run, "interactive", body, metaId, now);
                         return wait(run, node, now);
+                    }
+                    case "collect_input" -> {
+                        String body = fill(FlowLogic.text(c.path("text")), run, now);
+                        String metaId = messenger.sendText(run.contactId(), body);
+                        record(run, "text", body, metaId, now);
+                        return wait(run, node, now);
+                    }
+                    case "ask_call_permission" -> {
+                        String body = fill(FlowLogic.text(c.path("text")), run, now);
+                        if (body == null || body.isBlank()) {
+                            body = DEFAULT_CALL_TEXT;
+                        }
+                        if (windowOpen(run.dealId(), now)) {
+                            String metaId;
+                            try {
+                                metaId = messenger.sendCallPermissionRequest(run.contactId(), body);
+                            } catch (RuntimeException e) {
+                                if (!callLimitReached(e)) {
+                                    throw e;
+                                }
+                                // WhatsApp won't ask this customer again yet (it has asked too often): a rep calls back instead
+                                event(run, "ERROR", node.key(), Map.of("error", CALL_LIMIT));
+                                callbackTask(run, now);
+                                end(run, "ROUTED", CALL_LIMIT, now);
+                                return Outcome.ROUTED;
+                            }
+                            record(run, "interactive", body, metaId, now);
+                        } else {
+                            // Outside the window only an approved call-permission template may go (the rep's Ask to call does the same)
+                            TemplateService.Template t = callPermissionTemplate(run).orElse(null);
+                            if (t == null) {
+                                event(run, "ERROR", node.key(), Map.of("error", "no_call_permission_template"));
+                                end(run, "ROUTED", "no_call_permission_template", now);
+                                routeLead(run.dealId(), now);
+                                return Outcome.ROUTED;
+                            }
+                            String metaId = messenger.sendTemplate(run.contactId(), t.name(), t.language(), List.of());
+                            record(run, "template", t.body(), metaId, t.name(), now);
+                        }
+                        event(run, "SENT", node.key(), Map.of());
+                        key = c.path("next").asText(null);
+                    }
+                    case "wait_call_permission" -> {
+                        return wait(run, node, now);
+                    }
+                    case "send_template" -> {
+                        String problem = sendTemplate(run, c, now);
+                        if (problem != null) {
+                            event(run, "ERROR", node.key(), Map.of("error", problem));
+                            end(run, "ROUTED", problem, now);
+                            routeLead(run.dealId(), now);
+                            return Outcome.ROUTED;
+                        }
+                        event(run, "SENT", node.key(), Map.of("template", c.path("template").asText("")));
+                        key = c.path("next").asText(null);
                     }
                     case "condition" -> {
                         boolean yes = FlowLogic.compare(c.path("operator").asText("equals"),
@@ -448,19 +643,48 @@ public class FlowEngine {
         };
     }
 
+    /**
+     * The typed text a collect_input step accepts, trimmed, or null: a tap, a message that is not text, an empty text, one
+     * shorter than min_length or longer than the field keeps. Nothing is clipped: too long is asked again.
+     */
+    static String typedAnswer(JsonNode config, String replyId, String text) {
+        if (replyId != null || text == null) {
+            return null;
+        }
+        String answer = text.trim();
+        String field = config.path("save_to").asText("");
+        int max = field.startsWith("vars.") ? INPUT_VAR_MAX : INPUT_MAX.getOrDefault(field, 0);
+        int min = Math.max(1, config.path("min_length").asInt(1));
+        int length = answer.codePointCount(0, answer.length());
+        return length >= min && length <= max ? answer : null;
+    }
+
     /** Saves an answer on the contact or the lead: contact.language, lead.product, lead.quantity, lead.doctor, lead.branch */
     private void save(Run run, String field, String value, Instant now) {
+        save(run, field, value, now, false);
+    }
+
+    /**
+     * Saves an answer. A typed answer (collect_input: lead.size, lead.address or a run variable) is logged by its length
+     * only, so the run's events never hold the customer's text.
+     */
+    private void save(Run run, String field, String value, Instant now, boolean typed) {
         Timestamp at = Timestamp.from(now);
+        Map<String, Object> logged = typed ? Map.of("field", field, "length", value == null ? 0 : value.length())
+                : payload("field", field, "value", value);
         if (field.startsWith("vars.")) {
             // A value the flow keeps for later steps (the chosen day and time)
             saveVar(run, field.substring("vars.".length()), value);
-            event(run, "SAVED", null, payload("field", field, "value", value));
+            event(run, "SAVED", null, logged);
             return;
         }
         switch (field) {
             case "contact.language" -> jdbc.update("UPDATE contacts SET language = ?, updated_at = ? WHERE id = ?",
                     "other".equals(value) ? null : value, at, run.contactId());
             case "lead.product" -> jdbc.update("UPDATE deals SET product = ?, updated_at = ? WHERE id = ?", value, at, run.dealId());
+            // Typed by the customer (collect_input), already checked against INPUT_MAX
+            case "lead.size" -> jdbc.update("UPDATE deals SET size = ?, updated_at = ? WHERE id = ?", value, at, run.dealId());
+            case "lead.address" -> jdbc.update("UPDATE deals SET delivery_address = ?, updated_at = ? WHERE id = ?", value, at, run.dealId());
             // 1 to 9999 (ck_deals_quantity): anything else is left out, since a violation would abort the whole message
             case "lead.quantity" -> {
                 Integer quantity = quantityOf(value);
@@ -485,7 +709,7 @@ public class FlowEngine {
             }
             default -> log.warn("Flow tried to save an unknown field {}", field);
         }
-        event(run, "SAVED", null, payload("field", field, "value", value));
+        event(run, "SAVED", null, logged);
     }
 
     private static Integer quantityOf(String value) {
@@ -510,6 +734,88 @@ public class FlowEngine {
             case "count.branches" -> String.valueOf(leadBranch.activeBranches().size());
             default -> null;
         };
+    }
+
+    // ===== Calls and templates =====
+
+    /** Whether a send failed because WhatsApp's limit on call-permission requests to this customer is reached (#138009) */
+    static boolean callLimitReached(RuntimeException e) {
+        for (Throwable t = e; t != null; t = t.getCause()) {
+            if (t.getMessage() != null && t.getMessage().contains("(#" + META_CALL_LIMIT + ")")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** The approved call-permission template in the contact's language (Hindi when the contact is Hindi), else in English */
+    private Optional<TemplateService.Template> callPermissionTemplate(Run run) {
+        String waba = messenger.wabaOf(run.contactId());
+        if (waba == null) {
+            return Optional.empty();
+        }
+        String language = "hi".equals(contactLanguage(run.contactId())) ? "hi" : "en";
+        return templates.approvedCallPermission(waba, language).or(() -> templates.approvedCallPermission(waba, "en"));
+    }
+
+    /**
+     * Sends the step's approved template (config template = its name, language = en or hi, en by default), its variables
+     * filled from the lead. Returns null when sent, otherwise why not: no_template (not approved on this number's account)
+     * or no_appointment (the template names an appointment the lead does not have).
+     */
+    private String sendTemplate(Run run, JsonNode c, Instant now) {
+        String name = c.path("template").asText("").trim();
+        String language = c.path("language").asText("en");
+        String waba = messenger.wabaOf(run.contactId());
+        TemplateService.Template t = name.isEmpty() || waba == null ? null
+                : templates.approvedNamed(waba, name, language).filter(TemplateService.Template::complete).orElse(null);
+        if (t == null) {
+            return "no_template";
+        }
+        Map<String, String> sources = templateSources(run, now);
+        if (templates.needsAppointment(t, sources)) {
+            return "no_appointment";
+        }
+        TemplateService.Filled filled = templates.fill(t, sources);
+        String metaId = messenger.sendTemplate(run.contactId(), t.name(), t.language(), filled.params());
+        record(run, "template", filled.preview(), metaId, t.name(), now);
+        return null;
+    }
+
+    /** The lead's values for a template's variables, as a rep's template send fills them (there is no rep: REP_FIRST_NAME falls back) */
+    private Map<String, String> templateSources(Run run, Instant now) {
+        Map<String, String> out = new HashMap<>();
+        String name = one("SELECT name FROM contacts WHERE id = ?", run.contactId());
+        out.put("CUSTOMER_FIRST_NAME", name == null || name.isBlank() ? null : name.trim().split("\\s+")[0]);
+        out.put("PRODUCT", one("SELECT COALESCE(s.label, d.product) FROM deals d LEFT JOIN skill s ON s.code = d.product AND s.type = 'PRODUCT' "
+                + "WHERE d.id = ?", run.dealId()));
+        out.put("DOCTOR", one("SELECT doc.name FROM deals d JOIN doctor doc ON doc.id = d.doctor_id WHERE d.id = ?", run.dealId()));
+        out.put("BUSINESS_NAME", one("SELECT display_name FROM common.tenant_schemas WHERE tenant_id = ?", tenant()));
+        List<Map<String, Object>> next = jdbc.queryForList("SELECT id, start_at FROM appointment WHERE deal_id = ? "
+                + "AND status IN ('BOOKED','CONFIRMED') AND start_at >= ? ORDER BY start_at LIMIT 1", run.dealId(), Timestamp.from(now));
+        if (!next.isEmpty()) {
+            out.put("APPOINTMENT_DATETIME", TemplateService.appointmentDateTime(((Timestamp) next.get(0).get("start_at")).toInstant()));
+            out.put("APPOINTMENT_REF", TemplateService.appointmentRef((UUID) next.get(0).get("id")));
+        }
+        return out;
+    }
+
+    /**
+     * The customer allowed calls (or WhatsApp won't ask again yet): the lead gets an owner (routed now if it has none, so
+     * someone can call) and a CALLBACK task due now, unless one is already open for this lead. The task is made even when no
+     * rep is free yet, as for a missed call.
+     */
+    private void callbackTask(Run run, Instant now) {
+        routeLead(run.dealId(), now);
+        List<UUID> owners = jdbc.query("SELECT assigned_to FROM deals WHERE id = ?", (rs, i) -> rs.getObject("assigned_to", UUID.class), run.dealId());
+        // No owner yet (after hours, everyone busy): the task is made anyway, as for a missed call, and waits for the lead's rep
+        UUID owner = owners.isEmpty() ? null : owners.get(0);
+        int made = jdbc.update("INSERT INTO task (tenant_id, deal_id, owner_id, type, due_at, created_at) SELECT ?, ?, ?, 'CALLBACK', ?, ? "
+                        + "WHERE NOT EXISTS (SELECT 1 FROM task WHERE deal_id = ? AND type = 'CALLBACK' AND done_at IS NULL)",
+                tenant(), run.dealId(), owner, Timestamp.from(now), Timestamp.from(now), run.dealId());
+        if (made > 0) {
+            event(run, "TASK", null, Map.of("type", "CALLBACK"));
+        }
     }
 
     // ===== Hand-over to another flow =====
@@ -681,6 +987,14 @@ public class FlowEngine {
             String quantity = one("SELECT quantity::text FROM deals WHERE id = ?", run.dealId());
             out = out.replace("{{lead.quantity}}", quantity == null ? "" : quantity);
         }
+        if (out.contains("{{lead.size}}")) {
+            String size = one("SELECT size FROM deals WHERE id = ?", run.dealId());
+            out = out.replace("{{lead.size}}", size == null ? "" : size);
+        }
+        if (out.contains("{{lead.address}}")) {
+            String address = one("SELECT delivery_address FROM deals WHERE id = ?", run.dealId());
+            out = out.replace("{{lead.address}}", address == null ? "" : address);
+        }
         if (out.contains("{{lead.product}}")) {
             String product = one("SELECT COALESCE(s.label, d.product) FROM deals d LEFT JOIN skill s ON s.code = d.product AND s.type = 'PRODUCT' "
                     + "WHERE d.id = ?", run.dealId());
@@ -750,9 +1064,14 @@ public class FlowEngine {
 
     /** Stores what the flow sent in the lead's conversation, read now because a branch move can change it */
     private void record(Run run, String type, String body, String metaId, Instant now) {
+        record(run, type, body, metaId, null, now);
+    }
+
+    /** Stores a sent message in the lead's conversation; templateName is the approved template it was, or null */
+    private void record(Run run, String type, String body, String metaId, String templateName, Instant now) {
         UUID conversation = jdbc.queryForObject("SELECT conversation_id FROM deals WHERE id = ?", UUID.class, run.dealId());
         if (conversation != null) {
-            messenger.recordBotMessage(conversation, type, body, metaId, now);
+            messenger.recordBotMessage(conversation, type, body, metaId, templateName, now);
         }
     }
 

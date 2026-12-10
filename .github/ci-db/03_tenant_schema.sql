@@ -339,8 +339,9 @@ CREATE TABLE IF NOT EXISTS flow_node (
     id          uuid  PRIMARY KEY DEFAULT gen_random_uuid(),
     flow_id     uuid  NOT NULL REFERENCES flow(id) ON DELETE CASCADE,
     node_key    text  NOT NULL CHECK (node_key ~ '^[a-z0-9_]{1,40}$'),
-    node_type   text  NOT NULL CHECK (node_type IN ('start', 'send_message', 'send_buttons', 'send_list', 'condition',
-                                                   'set_field', 'book_appointment', 'start_flow', 'route', 'end')),
+    node_type   text  NOT NULL CHECK (node_type IN ('start', 'send_message', 'send_buttons', 'send_list', 'collect_input', 'condition',
+                                                   'set_field', 'book_appointment', 'ask_call_permission', 'wait_call_permission',
+                                                   'send_template', 'start_flow', 'route', 'end')),
     config      jsonb NOT NULL DEFAULT '{}',
     position_x  int   NOT NULL DEFAULT 0,   -- for the canvas (plan 16, Phase 4)
     position_y  int   NOT NULL DEFAULT 0,
@@ -634,6 +635,30 @@ CREATE UNIQUE INDEX IF NOT EXISTS ux_whatsapp_template_meta ON whatsapp_template
 ALTER TABLE whatsapp_template ADD COLUMN IF NOT EXISTS buttons jsonb NOT NULL DEFAULT '[]';
 -- Asks for WhatsApp call permission (Meta's call_permission_request component, plan 11); no quick-reply buttons then
 ALTER TABLE whatsapp_template ADD COLUMN IF NOT EXISTS call_permission boolean NOT NULL DEFAULT false;
+-- (migration release-2.7/2026-12-28-template-header-image.sql)
+-- Header format (plan 14, image header): TEXT uses header_text (or none when it is NULL); IMAGE sends a picture kept in
+-- whatsapp_template_image. Meta's own sample of the picture (its upload handle) is only needed at submit.
+ALTER TABLE whatsapp_template ADD COLUMN IF NOT EXISTS header_format text NOT NULL DEFAULT 'TEXT'
+    CHECK (header_format IN ('TEXT', 'IMAGE'));
+-- The picture of an IMAGE header, one per template (JPG or PNG, at most 5 MB)
+CREATE TABLE IF NOT EXISTS whatsapp_template_image (
+    template_id   uuid        PRIMARY KEY REFERENCES whatsapp_template(id) ON DELETE CASCADE,
+    content_type  text        NOT NULL CHECK (content_type IN ('image/jpeg', 'image/png')),
+    file_name     text        NOT NULL CHECK (char_length(file_name) <= 200),
+    bytes         bytea       NOT NULL CHECK (octet_length(bytes) BETWEEN 1 AND 5242880),
+    sha256        text        NOT NULL,
+    uploaded_by   uuid        REFERENCES common.users(id),
+    uploaded_at   timestamptz NOT NULL DEFAULT now()
+);
+-- Meta's media id for a picture on one sending number. Meta keeps uploaded media for 30 days, so an id older than 25 days
+-- is uploaded again before a send.
+CREATE TABLE IF NOT EXISTS whatsapp_media_upload (
+    phone_number_id text        NOT NULL,
+    sha256          text        NOT NULL,
+    media_id        text        NOT NULL,
+    uploaded_at     timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (phone_number_id, sha256)
+);
 
 -- ===== campaign: broadcasts and opt-out (migration release-2.1/2026-12-11-broadcasts.sql; docs/plans/17-broadcasts.md) =====
 -- STOP / बंद from the customer; NULL = may receive broadcasts. START clears it.

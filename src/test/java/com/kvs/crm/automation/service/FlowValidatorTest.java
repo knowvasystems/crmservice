@@ -184,4 +184,84 @@ class FlowValidatorTest {
         nodes.set(1, node("ask", "send_message", "{\"text\":\"Hello\",\"next\":\"route\"}"));
         assertThat(errorCodes(validate("NEW_LEAD", "start", nodes))).doesNotContain("text_missing");
     }
+
+    /** start → ask_address (typed) → route */
+    private static List<Node> collectFlow(String config) {
+        List<Node> nodes = new ArrayList<>();
+        nodes.add(node("start", "start", "{\"next\":\"ask_address\"}"));
+        nodes.add(node("ask_address", "collect_input", config));
+        nodes.add(node("route", "route", "{}"));
+        return nodes;
+    }
+
+    @Test
+    void aTypedAnswerStepNeedsItsQuestionAndAKnownField() {
+        assertThat(errorCodes(validate("NEW_LEAD", "start",
+                collectFlow("{\"text\":\"Your address?\",\"save_to\":\"lead.address\",\"min_length\":10,\"next\":\"route\"}")))).isEmpty();
+        assertThat(errorCodes(validate("NEW_LEAD", "start",
+                collectFlow("{\"text\":\"Size?\",\"save_to\":\"vars.size_note\",\"next\":\"route\"}")))).isEmpty();
+        assertThat(errorCodes(validate("NEW_LEAD", "start",
+                collectFlow("{\"save_to\":\"lead.size\",\"next\":\"route\"}")))).contains("text_missing");
+        assertThat(errorCodes(validate("NEW_LEAD", "start",
+                collectFlow("{\"text\":\"Size?\",\"save_to\":\"lead.product\",\"next\":\"route\"}")))).contains("bad_save_to");
+        assertThat(errorCodes(validate("NEW_LEAD", "start",
+                collectFlow("{\"text\":\"Size?\",\"save_to\":\"lead.size\",\"min_length\":41,\"next\":\"route\"}")))).contains("bad_min_length");
+        assertThat(errorCodes(validate("NEW_LEAD", "start",
+                collectFlow("{\"text\":\"Size?\",\"save_to\":\"lead.size\"}")))).contains("missing_target");
+    }
+
+    @Test
+    void aTypedAnswerStepWaitsSoALoopThroughItIsAllowed() {
+        List<Node> nodes = collectFlow("{\"text\":\"Size?\",\"save_to\":\"lead.size\",\"next\":\"again\"}");
+        nodes.add(node("again", "send_message", "{\"text\":\"Once more\",\"next\":\"ask_address\"}"));
+        assertThat(errorCodes(validate("NEW_LEAD", "start", nodes))).doesNotContain("loop_without_wait");
+    }
+
+    @Test
+    void theCallPermissionStepsNeedTheirQuestionAndBothAnswers() {
+        List<Node> nodes = new ArrayList<>();
+        nodes.add(node("start", "start", "{\"next\":\"ask_call\"}"));
+        nodes.add(node("ask_call", "ask_call_permission", "{\"text\":\"May we call?\",\"next\":\"wait_call\"}"));
+        nodes.add(node("wait_call", "wait_call_permission", "{\"accept_next\":\"route\",\"reject_next\":\"route\"}"));
+        nodes.add(node("route", "route", "{}"));
+        assertThat(errorCodes(validate("NEW_LEAD", "start", nodes))).isEmpty();
+
+        nodes.set(1, node("ask_call", "ask_call_permission", "{\"next\":\"wait_call\"}"));
+        nodes.set(2, node("wait_call", "wait_call_permission", "{\"accept_next\":\"route\"}"));
+        assertThat(errorCodes(validate("NEW_LEAD", "start", nodes))).contains("text_missing", "missing_target");
+    }
+
+    @Test
+    void theWaitForTheCallAnswerCountsAsWaitingInALoop() {
+        List<Node> nodes = new ArrayList<>();
+        nodes.add(node("start", "start", "{\"next\":\"ask_call\"}"));
+        nodes.add(node("ask_call", "ask_call_permission", "{\"text\":\"May we call?\",\"next\":\"wait_call\"}"));
+        nodes.add(node("wait_call", "wait_call_permission", "{\"accept_next\":\"route\",\"reject_next\":\"ask_call\"}"));
+        nodes.add(node("route", "route", "{}"));
+        assertThat(errorCodes(validate("NEW_LEAD", "start", nodes))).doesNotContain("loop_without_wait");
+    }
+
+    @Test
+    void aTemplateStepNeedsATemplateInEnglishOrHindi() {
+        List<Node> nodes = new ArrayList<>();
+        nodes.add(node("start", "start", "{\"next\":\"tpl\"}"));
+        nodes.add(node("tpl", "send_template", "{\"template\":\"follow_up_checkin\",\"next\":\"route\"}"));
+        nodes.add(node("route", "route", "{}"));
+        assertThat(errorCodes(validate("NEW_LEAD", "start", nodes))).isEmpty();
+
+        nodes.set(1, node("tpl", "send_template", "{\"language\":\"fr\",\"next\":\"route\"}"));
+        assertThat(errorCodes(validate("NEW_LEAD", "start", nodes))).contains("no_template", "bad_language");
+    }
+
+    @Test
+    void aTemplateReplyFlowNeedsTheButtonItStartsOn() {
+        List<Node> nodes = validLeadFlow();
+        assertThat(errorCodes(FlowValidator.validate("TEMPLATE_REPLY", JSON.createObjectNode(), "start", nodes))).contains("no_buttons");
+        try {
+            assertThat(errorCodes(FlowValidator.validate("TEMPLATE_REPLY", JSON.readTree("{\"buttons\":[\"Book now\"]}"), "start", nodes)))
+                    .doesNotContain("no_buttons");
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
+    }
 }

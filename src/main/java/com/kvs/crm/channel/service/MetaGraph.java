@@ -29,6 +29,7 @@ public class MetaGraph {
     private final RestClient rest;
     private final ObjectMapper json;
     private final String version;
+    private final String baseUrl;
 
     public MetaGraph(WhatsAppApiProperties props, ObjectMapper json) {
         SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
@@ -37,6 +38,7 @@ public class MetaGraph {
         this.rest = RestClient.builder().baseUrl(props.baseUrl()).requestFactory(factory).build();
         this.json = json;
         this.version = props.graphVersion();
+        this.baseUrl = props.baseUrl();
     }
 
     public NumberInfo number(String step, String token, String phoneNumberId) {
@@ -160,6 +162,64 @@ public class MetaGraph {
                 .header("Authorization", "Bearer " + token)
                 .retrieve()
                 .body(JsonNode.class));
+    }
+
+    // ===== Pictures (plan 14, image header) =====
+
+    /**
+     * Gives Meta a sample of a template's header picture for its review, through the app's resumable upload: open a session
+     * on the app, send the bytes, get a handle. The handle goes in the template's header example.
+     */
+    public String uploadSample(String step, String token, String appId, String fileName, String contentType, byte[] bytes) {
+        JsonNode session = call(step, () -> rest.post()
+                .uri("/{v}/{app}/uploads?file_name={n}&file_length={l}&file_type={t}", version, appId, fileName, bytes.length, contentType)
+                .header("Authorization", "Bearer " + token)
+                .retrieve()
+                .body(JsonNode.class));
+        String id = session.path("id").asText("");
+        if (id.isBlank()) {
+            throw new MetaCallException(new MetaError(step, null, null, null, "Meta did not open an upload for the picture."));
+        }
+        // The id is "upload:<id>?sig=<sig>": used as it is, so its ? and : are not encoded
+        java.net.URI uri = java.net.URI.create(baseUrl.replaceAll("/+$", "") + "/" + version + "/" + id);
+        JsonNode done = call(step, () -> rest.post().uri(uri)
+                .header("Authorization", "OAuth " + token)
+                .header("file_offset", "0")
+                .contentType(MediaType.APPLICATION_OCTET_STREAM)
+                .body(bytes)
+                .retrieve()
+                .body(JsonNode.class));
+        String handle = done.path("h").asText("");
+        if (handle.isBlank()) {
+            throw new MetaCallException(new MetaError(step, null, null, null, "Meta took the picture without a handle."));
+        }
+        return handle;
+    }
+
+    /** Uploads a picture to a sending number's media, for a message to carry. Returns Meta's media id (kept 30 days). */
+    public String uploadMedia(String step, String token, String phoneNumberId, String fileName, String contentType, byte[] bytes) {
+        org.springframework.util.LinkedMultiValueMap<String, Object> parts = new org.springframework.util.LinkedMultiValueMap<>();
+        parts.add("messaging_product", "whatsapp");
+        parts.add("type", contentType);
+        org.springframework.http.HttpHeaders fileHeaders = new org.springframework.http.HttpHeaders();
+        fileHeaders.setContentType(MediaType.parseMediaType(contentType));
+        parts.add("file", new org.springframework.http.HttpEntity<>(new org.springframework.core.io.ByteArrayResource(bytes) {
+            @Override
+            public String getFilename() {
+                return fileName;
+            }
+        }, fileHeaders));
+        JsonNode body = call(step, () -> rest.post().uri("/{v}/{id}/media", version, phoneNumberId)
+                .header("Authorization", "Bearer " + token)
+                .contentType(MediaType.MULTIPART_FORM_DATA)
+                .body(parts)
+                .retrieve()
+                .body(JsonNode.class));
+        String id = body.path("id").asText("");
+        if (id.isBlank()) {
+            throw new MetaCallException(new MetaError(step, null, null, null, "Meta took the picture without a media id."));
+        }
+        return id;
     }
 
     private JsonNode get(String step, String token, String uri, Object... vars) {

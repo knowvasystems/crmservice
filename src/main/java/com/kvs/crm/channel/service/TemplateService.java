@@ -56,18 +56,43 @@ public class TemplateService {
     public record Template(UUID id, String wabaId, String metaId, String name, String language, String category,
                            String headerText, String body, String footerText, List<Variable> variables, String status,
                            String rejectedReason, boolean enabled, Instant syncedAt, List<String> buttons,
-                           boolean callPermission) {
+                           boolean callPermission, String headerFormat, boolean hasImage) {
 
-        /** Every {{n}} in the body has a variable, so the message can be filled in */
+        /** A template without an image header (the form most callers and tests build) */
+        public Template(UUID id, String wabaId, String metaId, String name, String language, String category, String headerText,
+                        String body, String footerText, List<Variable> variables, String status, String rejectedReason,
+                        boolean enabled, Instant syncedAt, List<String> buttons, boolean callPermission) {
+            this(id, wabaId, metaId, name, language, category, headerText, body, footerText, variables, status, rejectedReason,
+                    enabled, syncedAt, buttons, callPermission, TEXT, false);
+        }
+
+        public boolean imageHeader() {
+            return IMAGE.equals(headerFormat);
+        }
+
+        /** Every {{n}} in the body has a variable, and an image header has its picture, so the message can be sent */
         public boolean complete() {
-            return variables.size() == placeholders(body).size();
+            return variables.size() == placeholders(body).size() && (!imageHeader() || hasImage);
         }
     }
+
+    /** Header formats: TEXT (header_text, or no header when it is empty) or IMAGE (a picture, plan 14) */
+    public static final String TEXT = "TEXT";
+    public static final String IMAGE = "IMAGE";
 
     /** What the editor saves */
     public record TemplateRequest(String name, String language, String headerText, String body, String footerText,
                                   List<Variable> variables, String category, List<String> buttons,
-                                  Boolean callPermission) {
+                                  Boolean callPermission, String headerFormat) {
+
+        public TemplateRequest(String name, String language, String headerText, String body, String footerText,
+                               List<Variable> variables, String category, List<String> buttons, Boolean callPermission) {
+            this(name, language, headerText, body, footerText, variables, category, buttons, callPermission, null);
+        }
+
+        boolean imageHeader() {
+            return IMAGE.equalsIgnoreCase(headerFormat == null ? "" : headerFormat.trim());
+        }
     }
 
     /** Most quick-reply buttons a template can have, and the most characters in one (Meta's limits) */
@@ -87,9 +112,12 @@ public class TemplateService {
     private final ChannelSettings settings;
     private final ObjectMapper json;
     private final Clock clock;
+    private final TemplateImages images;
 
+    @org.springframework.beans.factory.annotation.Autowired
     public TemplateService(JdbcTemplate jdbc, LeadAccess access, MetaGraph graph, ChannelSettings settings, ObjectMapper json,
-                           Clock clock) {
+                           Clock clock, TemplateImages images) {
+        this.images = images;
         this.jdbc = jdbc;
         this.access = access;
         this.graph = graph;
@@ -98,8 +126,15 @@ public class TemplateService {
         this.clock = clock;
     }
 
+    /** Without the picture store: for tests of the pure helpers */
+    public TemplateService(JdbcTemplate jdbc, LeadAccess access, MetaGraph graph, ChannelSettings settings, ObjectMapper json,
+                           Clock clock) {
+        this(jdbc, access, graph, settings, json, clock, null);
+    }
+
     private static final String COLUMNS = "id, waba_id, meta_id, name, language, category, header_text, body, footer_text, "
-            + "variables::text AS variables, status, rejected_reason, enabled, synced_at, buttons::text AS buttons, call_permission";
+            + "variables::text AS variables, status, rejected_reason, enabled, synced_at, buttons::text AS buttons, call_permission, "
+            + "header_format, EXISTS (SELECT 1 FROM whatsapp_template_image i WHERE i.template_id = whatsapp_template.id) AS has_image";
 
     // ---- Reading ----
 
@@ -107,6 +142,28 @@ public class TemplateService {
     public List<Template> list(UserRef caller) {
         access.requireManager(caller);
         return jdbc.query("SELECT " + COLUMNS + " FROM whatsapp_template ORDER BY status, name, language", (rs, i) -> read(rs));
+    }
+
+    /** A sendable template as a rep sees it on the Templates page: no Meta id, status or account */
+    public record Available(UUID id, String name, String language, String category, String headerFormat, String headerText,
+                            String body, String footerText, List<Variable> variables, List<String> buttons,
+                            boolean callPermission, boolean hasImage) {
+    }
+
+    /**
+     * Every template a rep can send now, on any of the tenant's WhatsApp accounts: approved, shown to reps and complete (the
+     * same rule as the send pop-up). Read only; any signed-in user of the tenant.
+     */
+    public List<Available> available(UserRef caller) {
+        if (caller == null) {
+            throw ApiException.forbidden("forbidden", "Sign in first");
+        }
+        return jdbc.query("SELECT " + COLUMNS + " FROM whatsapp_template WHERE status = 'APPROVED' AND enabled "
+                        + "AND waba_id IN (SELECT waba_id FROM whatsapp_config) ORDER BY name, language", (rs, i) -> read(rs)).stream()
+                .filter(Template::complete)
+                .map(t -> new Available(t.id(), t.name(), t.language(), t.category(), t.headerFormat(), t.headerText(), t.body(),
+                        t.footerText(), t.variables(), t.buttons(), t.callPermission(), t.hasImage()))
+                .toList();
     }
 
     /** The approved, enabled templates of one WABA whose variables are complete: what the send pop-up offers */
@@ -208,15 +265,17 @@ public class TemplateService {
         List<String> buttons = validateButtons(request.buttons());
         String buttonsJson = toJsonList(buttons);
         boolean callPermission = validateCallPermission(request.callPermission(), buttons);
+        String headerFormat = request.imageHeader() ? IMAGE : TEXT;
+        String headerText = request.imageHeader() ? null : blankToNull(request.headerText());
         Timestamp now = Timestamp.from(clock.instant());
         if (id == null) {
             try {
                 UUID created = jdbc.queryForObject(
                         "INSERT INTO whatsapp_template (tenant_id, waba_id, name, language, category, header_text, body, footer_text, variables, "
-                                + "buttons, call_permission, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, CAST(? AS jsonb), CAST(? AS jsonb), ?, ?, ?, ?) RETURNING id",
+                                + "buttons, call_permission, header_format, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, CAST(? AS jsonb), CAST(? AS jsonb), ?, ?, ?, ?, ?) RETURNING id",
                         UUID.class, tenant(), sender.wabaId(), request.name(), request.language(), category,
-                        blankToNull(request.headerText()), request.body(), blankToNull(request.footerText()), variablesJson, buttonsJson,
-                        callPermission, caller.id(), now, now);
+                        headerText, request.body(), blankToNull(request.footerText()), variablesJson, buttonsJson,
+                        callPermission, headerFormat, caller.id(), now, now);
                 return get(created);
             } catch (org.springframework.dao.DuplicateKeyException e) {
                 throw ApiException.conflict("template_exists", "A template with this name and language already exists");
@@ -229,9 +288,12 @@ public class TemplateService {
         // A changed rejected template goes back to draft: it must be submitted again
         try {
             jdbc.update("UPDATE whatsapp_template SET name = ?, language = ?, category = ?, header_text = ?, body = ?, footer_text = ?, "
-                            + "variables = CAST(? AS jsonb), buttons = CAST(? AS jsonb), call_permission = ?, status = 'DRAFT', rejected_reason = NULL, updated_at = ? WHERE id = ?",
-                    request.name(), request.language(), category, blankToNull(request.headerText()), request.body(),
-                    blankToNull(request.footerText()), variablesJson, buttonsJson, callPermission, now, id);
+                            + "variables = CAST(? AS jsonb), buttons = CAST(? AS jsonb), call_permission = ?, header_format = ?, status = 'DRAFT', rejected_reason = NULL, updated_at = ? WHERE id = ?",
+                    request.name(), request.language(), category, headerText, request.body(),
+                    blankToNull(request.footerText()), variablesJson, buttonsJson, callPermission, headerFormat, now, id);
+            if (!IMAGE.equals(headerFormat)) {
+                jdbc.update("DELETE FROM whatsapp_template_image WHERE template_id = ?", id);
+            }
         } catch (org.springframework.dao.DuplicateKeyException e) {
             throw ApiException.conflict("template_exists", "A template with this name and language already exists");
         }
@@ -248,13 +310,17 @@ public class TemplateService {
         if (!"DRAFT".equals(t.status()) && !"REJECTED".equals(t.status())) {
             throw ApiException.conflict("not_submittable", "This template is already with Meta or approved");
         }
+        if (t.imageHeader() && !t.hasImage()) {
+            throw ApiException.badRequest("image_missing", "Add the header picture before you submit");
+        }
         if (!t.complete()) {
             throw ApiException.badRequest("variables_missing", "Set every variable before you submit");
         }
         Sender sender = senderFor(t.wabaId()).orElseThrow(() -> ApiException.badRequest("no_number",
                 "The number for this template's WhatsApp account is not saved any more"));
         String token = tokenFor(sender);
-        List<Map<String, Object>> components = components(t);
+        String handle = t.imageHeader() ? images.reviewHandle(token, images.get(id).orElseThrow()) : null;
+        List<Map<String, Object>> components = components(t, handle);
         String metaId;
         if (t.metaId() != null && "REJECTED".equals(t.status())) {
             graph.editTemplate("template_submit", token, t.metaId(), Map.of("components", components));
@@ -277,6 +343,9 @@ public class TemplateService {
         Template t = get(id);
         if (on && !"APPROVED".equals(t.status())) {
             throw ApiException.conflict("not_approved", "Only an approved template can be shown to reps");
+        }
+        if (on && t.imageHeader() && !t.hasImage()) {
+            throw ApiException.badRequest("image_missing", "Add the header picture before you show it to reps");
         }
         if (on && !t.complete()) {
             throw ApiException.badRequest("variables_missing", "Set every variable before you show it to reps");
@@ -316,6 +385,42 @@ public class TemplateService {
                     + "WHERE waba_id = ? AND name = ? AND id <> ?", Timestamp.from(clock.instant()), t.wabaId(), t.name(), id);
         }
         jdbc.update("DELETE FROM whatsapp_template WHERE id = ?", id);
+    }
+
+    // ---- The header picture (plan 14, image header) ----
+
+    /**
+     * Keeps the header picture of an image-header template. Any status: an approved template's picture can change, since
+     * the picture is sent with each message (Meta reviewed only a sample).
+     */
+    public Template setImage(UserRef caller, UUID id, String fileName, byte[] bytes) {
+        access.requireAdmin(caller);
+        Template t = get(id);
+        if (!t.imageHeader()) {
+            throw ApiException.conflict("not_image_header", "This template has no picture header");
+        }
+        images.save(id, fileName, bytes, caller.id());
+        jdbc.update("UPDATE whatsapp_template SET updated_at = ? WHERE id = ?", Timestamp.from(clock.instant()), id);
+        return get(id);
+    }
+
+    /** Removes the picture of a draft or rejected template */
+    public Template removeImage(UserRef caller, UUID id) {
+        access.requireAdmin(caller);
+        Template t = get(id);
+        if (!"DRAFT".equals(t.status()) && !"REJECTED".equals(t.status())) {
+            throw ApiException.conflict("not_editable", "Replace the picture instead: an approved template needs one");
+        }
+        images.remove(id);
+        return get(id);
+    }
+
+    /** The picture, for the editor's preview (managers and admins) and the rep Templates page (only a template reps can send) */
+    public TemplateImages.Image image(UserRef caller, UUID id) {
+        if (!caller.isManager() && available(caller).stream().noneMatch(a -> a.id().equals(id))) {
+            throw ApiException.notFound();
+        }
+        return images.get(id).orElseThrow(ApiException::notFound);
     }
 
     // ---- Meta sync and webhook ----
@@ -472,8 +577,15 @@ public class TemplateService {
 
     /** The Meta components: optional header, body (with examples for review), optional footer */
     List<Map<String, Object>> components(Template t) {
+        return components(t, null);
+    }
+
+    /** With an image header, imageHandle is Meta's handle for the sample picture (its review needs one) */
+    List<Map<String, Object>> components(Template t, String imageHandle) {
         List<Map<String, Object>> components = new ArrayList<>();
-        if (t.headerText() != null) {
+        if (t.imageHeader()) {
+            components.add(Map.of("type", "HEADER", "format", "IMAGE", "example", Map.of("header_handle", List.of(imageHandle))));
+        } else if (t.headerText() != null) {
             components.add(Map.of("type", "HEADER", "format", "TEXT", "text", t.headerText()));
         }
         Map<String, Object> body = new HashMap<>();
@@ -521,13 +633,19 @@ public class TemplateService {
         String status = Optional.ofNullable(mapStatus(t.path("status").asText(""))).orElse("PENDING");
         String reason = nullIfNone(t.path("rejected_reason").asText(null));
         Timestamp now = Timestamp.from(clock.instant());
+        String headerFormat = TEXT;
+        for (JsonNode c : t.path("components")) {
+            if ("HEADER".equalsIgnoreCase(c.path("type").asText("")) && "IMAGE".equalsIgnoreCase(c.path("format").asText(""))) {
+                headerFormat = IMAGE;
+            }
+        }
         List<Map<String, Object>> existing = jdbc.queryForList(
                 "SELECT id FROM whatsapp_template WHERE meta_id = ? OR (waba_id = ? AND name = ? AND language = ?) LIMIT 1",
                 metaId, wabaId, name, language);
         if (!existing.isEmpty()) {
-            jdbc.update("UPDATE whatsapp_template SET meta_id = ?, status = ?, category = ?, rejected_reason = ?, synced_at = ?, "
-                            + "updated_at = ? WHERE id = ?",
-                    metaId, status, category, reason, now, now, existing.get(0).get("id"));
+            jdbc.update("UPDATE whatsapp_template SET meta_id = ?, status = ?, category = ?, header_format = ?, rejected_reason = ?, "
+                            + "synced_at = ?, updated_at = ? WHERE id = ?",
+                    metaId, status, category, headerFormat, reason, now, now, existing.get(0).get("id"));
             return;
         }
         // Made in WhatsApp Manager: imported as a draft with no variables, so it is not offered until someone sets them
@@ -556,9 +674,10 @@ public class TemplateService {
             return;
         }
         jdbc.update("INSERT INTO whatsapp_template (tenant_id, waba_id, meta_id, name, language, category, header_text, body, footer_text, "
-                        + "buttons, call_permission, status, rejected_reason, enabled, synced_at, created_at, updated_at) "
-                        + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CAST(? AS jsonb), ?, ?, ?, false, ?, ?, ?)",
-                tenant(), wabaId, metaId, name, language, category, header, body, footer, toJsonList(buttons), callPermission, status, reason, now, now, now);
+                        + "buttons, call_permission, header_format, status, rejected_reason, enabled, synced_at, created_at, updated_at) "
+                        + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CAST(? AS jsonb), ?, ?, ?, ?, false, ?, ?, ?)",
+                tenant(), wabaId, metaId, name, language, category, IMAGE.equals(headerFormat) ? null : header, body, footer,
+                toJsonList(buttons), callPermission, headerFormat, status, reason, now, now, now);
     }
 
     private Template get(UUID id) {
@@ -575,7 +694,8 @@ public class TemplateService {
                 rs.getString("language"), rs.getString("category"), rs.getString("header_text"), rs.getString("body"),
                 rs.getString("footer_text"), variables(rs.getString("variables")), rs.getString("status"),
                 rs.getString("rejected_reason"), rs.getBoolean("enabled"), synced == null ? null : synced.toInstant(),
-                buttons(rs.getString("buttons")), rs.getBoolean("call_permission"));
+                buttons(rs.getString("buttons")), rs.getBoolean("call_permission"), rs.getString("header_format"),
+                rs.getBoolean("has_image"));
     }
 
     private List<String> buttons(String text) {

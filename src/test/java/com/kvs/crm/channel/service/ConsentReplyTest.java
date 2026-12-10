@@ -28,11 +28,11 @@ class ConsentReplyTest {
     }
 
     @Test
-    void anyOtherTemplateButtonIsNotAConsentAnswer() throws Exception {
+    void anyOtherTemplateButtonIsNotAConsentAnswerButCarriesItsTextForATemplateReplyFlow() throws Exception {
         var content = WhatsAppInboundProcessor.Content.of(json.readTree("""
                 {"type":"button","button":{"payload":"Later","text":"Later"}}"""));
 
-        assertThat(content.replyId()).isNull();
+        assertThat(content.replyId()).isEqualTo("template_button:Later");
         assertThat(content.text()).isEqualTo("Later");
     }
 }
