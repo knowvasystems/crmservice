@@ -42,8 +42,11 @@ public class LeadStageService {
     private final LeadAccess access;
     private final QueueDrain drain;
     private final ApplicationEventPublisher events;
+    private final LeadTypeSettings leadTypes;
 
-    public LeadStageService(JdbcTemplate jdbc, LeadAccess access, QueueDrain drain, ApplicationEventPublisher events) {
+    public LeadStageService(JdbcTemplate jdbc, LeadAccess access, QueueDrain drain, ApplicationEventPublisher events,
+                            LeadTypeSettings leadTypes) {
+        this.leadTypes = leadTypes;
         this.jdbc = jdbc;
         this.access = access;
         this.drain = drain;
@@ -149,6 +152,7 @@ public class LeadStageService {
     @Transactional
     public void setOrder(UserRef caller, UUID dealId, Integer quantity, String size, String deliveryAddress, Instant now) {
         access.requireView(caller, dealId);
+        leadTypes.requireBuy();
         if (quantity != null && (quantity < 1 || quantity > 9999)) {
             throw ApiException.badRequest("quantity_range", "The quantity is 1 to 9999.");
         }
@@ -174,6 +178,7 @@ public class LeadStageService {
     @Transactional
     public void saveAddressToContact(UserRef caller, UUID dealId, Instant now) {
         access.requireView(caller, dealId);
+        leadTypes.requireBuy();
         String address = jdbc.queryForObject("SELECT delivery_address FROM deals WHERE id = ?", String.class, dealId);
         if (address == null || address.isBlank()) {
             throw ApiException.badRequest("no_address", "Add a delivery address to the lead first.");
