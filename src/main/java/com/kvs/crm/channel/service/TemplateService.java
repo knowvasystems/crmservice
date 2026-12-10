@@ -56,7 +56,16 @@ public class TemplateService {
     public record Template(UUID id, String wabaId, String metaId, String name, String language, String category,
                            String headerText, String body, String footerText, List<Variable> variables, String status,
                            String rejectedReason, boolean enabled, Instant syncedAt, List<String> buttons,
-                           boolean callPermission, String headerFormat, boolean hasImage) {
+                           boolean callPermission, String headerFormat, boolean hasImage, AuthOptions auth) {
+
+        /** A Utility or Marketing template (no Authentication extras) */
+        public Template(UUID id, String wabaId, String metaId, String name, String language, String category, String headerText,
+                        String body, String footerText, List<Variable> variables, String status, String rejectedReason,
+                        boolean enabled, Instant syncedAt, List<String> buttons, boolean callPermission, String headerFormat,
+                        boolean hasImage) {
+            this(id, wabaId, metaId, name, language, category, headerText, body, footerText, variables, status, rejectedReason,
+                    enabled, syncedAt, buttons, callPermission, headerFormat, hasImage, null);
+        }
 
         /** A template without an image header (the form most callers and tests build) */
         public Template(UUID id, String wabaId, String metaId, String name, String language, String category, String headerText,
@@ -70,11 +79,38 @@ public class TemplateService {
             return IMAGE.equals(headerFormat);
         }
 
-        /** Every {{n}} in the body has a variable, and an image header has its picture, so the message can be sent */
+        /** A one-time code template (Meta's Authentication category): never sent to a lead from the app */
+        public boolean authentication() {
+            return AUTHENTICATION.equals(category);
+        }
+
+        /**
+         * Every {{n}} in the body has a variable, and an image header has its picture, so the message can be sent. An
+         * Authentication template's {{1}} is the code, filled when it is sent, so it is complete as it is.
+         */
         public boolean complete() {
-            return variables.size() == placeholders(body).size() && (!imageHeader() || hasImage);
+            return authentication() || variables.size() == placeholders(body).size() && (!imageHeader() || hasImage);
         }
     }
+
+    /**
+     * The extras Meta lets an admin choose for an Authentication template (its wording is Meta's own): the security note,
+     * the expiry line (1 to 90 minutes, or none), and the code button: COPY_CODE with its text, or ONE_TAP autofill with
+     * the Android app's package name and signature hash (Meta shows Copy code when the app can't autofill).
+     */
+    public record AuthOptions(Boolean securityNote, Integer expiryMinutes, String otpType, String buttonText,
+                              String packageName, String signatureHash) {
+    }
+
+    /** Meta's category for one-time codes */
+    public static final String AUTHENTICATION = "AUTHENTICATION";
+    static final String COPY_CODE = "COPY_CODE";
+    static final String ONE_TAP = "ONE_TAP";
+    static final int MAX_EXPIRY_MINUTES = 90;
+    /** SQL: not a one-time code template. Lead messages, flows and system messages never send one. */
+    static final String NOT_AUTH = "category <> 'AUTHENTICATION' ";
+    static final Pattern PACKAGE_NAME = Pattern.compile("^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+$");
+    static final Pattern SIGNATURE_HASH = Pattern.compile("^[A-Za-z0-9+/]{11}$");
 
     /** Header formats: TEXT (header_text, or no header when it is empty) or IMAGE (a picture, plan 14) */
     public static final String TEXT = "TEXT";
@@ -83,11 +119,17 @@ public class TemplateService {
     /** What the editor saves */
     public record TemplateRequest(String name, String language, String headerText, String body, String footerText,
                                   List<Variable> variables, String category, List<String> buttons,
-                                  Boolean callPermission, String headerFormat) {
+                                  Boolean callPermission, String headerFormat, AuthOptions auth) {
+
+        public TemplateRequest(String name, String language, String headerText, String body, String footerText,
+                               List<Variable> variables, String category, List<String> buttons, Boolean callPermission,
+                               String headerFormat) {
+            this(name, language, headerText, body, footerText, variables, category, buttons, callPermission, headerFormat, null);
+        }
 
         public TemplateRequest(String name, String language, String headerText, String body, String footerText,
                                List<Variable> variables, String category, List<String> buttons, Boolean callPermission) {
-            this(name, language, headerText, body, footerText, variables, category, buttons, callPermission, null);
+            this(name, language, headerText, body, footerText, variables, category, buttons, callPermission, null, null);
         }
 
         boolean imageHeader() {
@@ -99,8 +141,8 @@ public class TemplateService {
     static final int MAX_BUTTONS = 3;
     static final int MAX_BUTTON_TEXT = 25;
 
-    /** The categories the app writes. Meta's AUTHENTICATION templates are not kept here. */
-    static final Set<String> CATEGORIES = Set.of("UTILITY", "MARKETING");
+    /** The categories the app writes and keeps: Utility and Marketing for leads, Authentication for one-time codes */
+    static final Set<String> CATEGORIES = Set.of("UTILITY", "MARKETING", "AUTHENTICATION");
 
     /** The sender for a WABA: any number of the account (its token is used) */
     record Sender(String phoneNumberId, String wabaId) {
@@ -134,7 +176,8 @@ public class TemplateService {
 
     private static final String COLUMNS = "id, waba_id, meta_id, name, language, category, header_text, body, footer_text, "
             + "variables::text AS variables, status, rejected_reason, enabled, synced_at, buttons::text AS buttons, call_permission, "
-            + "header_format, EXISTS (SELECT 1 FROM whatsapp_template_image i WHERE i.template_id = whatsapp_template.id) AS has_image";
+            + "header_format, EXISTS (SELECT 1 FROM whatsapp_template_image i WHERE i.template_id = whatsapp_template.id) AS has_image, "
+            + "auth_options::text AS auth_options";
 
     // ---- Reading ----
 
@@ -158,7 +201,7 @@ public class TemplateService {
         if (caller == null) {
             throw ApiException.forbidden("forbidden", "Sign in first");
         }
-        return jdbc.query("SELECT " + COLUMNS + " FROM whatsapp_template WHERE status = 'APPROVED' AND enabled "
+        return jdbc.query("SELECT " + COLUMNS + " FROM whatsapp_template WHERE status = 'APPROVED' AND enabled AND " + NOT_AUTH
                         + "AND waba_id IN (SELECT waba_id FROM whatsapp_config) ORDER BY name, language", (rs, i) -> read(rs)).stream()
                 .filter(Template::complete)
                 .map(t -> new Available(t.id(), t.name(), t.language(), t.category(), t.headerFormat(), t.headerText(), t.body(),
@@ -168,20 +211,22 @@ public class TemplateService {
 
     /** The approved, enabled templates of one WABA whose variables are complete: what the send pop-up offers */
     public List<Template> approvedFor(String wabaId) {
-        return jdbc.query("SELECT " + COLUMNS + " FROM whatsapp_template WHERE waba_id = ? AND status = 'APPROVED' AND enabled "
-                + "ORDER BY name, language", (rs, i) -> read(rs), wabaId).stream().filter(Template::complete).toList();
+        return jdbc.query("SELECT " + COLUMNS + " FROM whatsapp_template WHERE waba_id = ? AND status = 'APPROVED' AND enabled AND "
+                + NOT_AUTH + "ORDER BY name, language", (rs, i) -> read(rs), wabaId).stream().filter(Template::complete).toList();
     }
 
     /** One approved, enabled template by id, or empty when it is not sendable */
     public Optional<Template> sendable(UUID id, String wabaId) {
         return jdbc.query("SELECT " + COLUMNS + " FROM whatsapp_template WHERE id = ?", (rs, i) -> read(rs), id).stream()
-                .filter(t -> t.wabaId().equals(wabaId) && "APPROVED".equals(t.status()) && t.enabled() && t.complete())
+                .filter(t -> t.wabaId().equals(wabaId) && "APPROVED".equals(t.status()) && t.enabled() && t.complete()
+                        && !t.authentication())
                 .findFirst();
     }
 
     /** The approved template with this name and language on a WABA (any enabled state), or empty. For a system message such as the call consent. */
     public Optional<Template> approvedNamed(String wabaId, String name, String language) {
-        return jdbc.query("SELECT " + COLUMNS + " FROM whatsapp_template WHERE waba_id = ? AND name = ? AND language = ? AND status = 'APPROVED'",
+        return jdbc.query("SELECT " + COLUMNS + " FROM whatsapp_template WHERE waba_id = ? AND name = ? AND language = ? AND status = 'APPROVED' AND "
+                        + NOT_AUTH,
                 (rs, i) -> read(rs), wabaId, name, language).stream().findFirst();
     }
 
@@ -259,8 +304,12 @@ public class TemplateService {
         access.requireAdmin(caller);
         Sender sender = defaultSender().orElseThrow(() -> ApiException.badRequest("no_number",
                 "Connect a WhatsApp number in Settings first. Templates belong to its WhatsApp Business Account."));
-        List<Variable> variables = validate(request);
         String category = categoryOf(request.category());
+        if (AUTHENTICATION.equals(category)) {
+            request = authRequest(request);
+        }
+        List<Variable> variables = AUTHENTICATION.equals(category) ? List.of() : validate(request);
+        String authJson = toJson(request.auth());
         String variablesJson = toJson(variables);
         List<String> buttons = validateButtons(request.buttons());
         String buttonsJson = toJsonList(buttons);
@@ -272,10 +321,11 @@ public class TemplateService {
             try {
                 UUID created = jdbc.queryForObject(
                         "INSERT INTO whatsapp_template (tenant_id, waba_id, name, language, category, header_text, body, footer_text, variables, "
-                                + "buttons, call_permission, header_format, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, CAST(? AS jsonb), CAST(? AS jsonb), ?, ?, ?, ?, ?) RETURNING id",
+                                + "buttons, call_permission, header_format, auth_options, created_by, created_at, updated_at) "
+                                + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, CAST(? AS jsonb), CAST(? AS jsonb), ?, ?, CAST(? AS jsonb), ?, ?, ?) RETURNING id",
                         UUID.class, tenant(), sender.wabaId(), request.name(), request.language(), category,
                         headerText, request.body(), blankToNull(request.footerText()), variablesJson, buttonsJson,
-                        callPermission, headerFormat, caller.id(), now, now);
+                        callPermission, headerFormat, authJson, caller.id(), now, now);
                 return get(created);
             } catch (org.springframework.dao.DuplicateKeyException e) {
                 throw ApiException.conflict("template_exists", "A template with this name and language already exists");
@@ -288,9 +338,10 @@ public class TemplateService {
         // A changed rejected template goes back to draft: it must be submitted again
         try {
             jdbc.update("UPDATE whatsapp_template SET name = ?, language = ?, category = ?, header_text = ?, body = ?, footer_text = ?, "
-                            + "variables = CAST(? AS jsonb), buttons = CAST(? AS jsonb), call_permission = ?, header_format = ?, status = 'DRAFT', rejected_reason = NULL, updated_at = ? WHERE id = ?",
+                            + "variables = CAST(? AS jsonb), buttons = CAST(? AS jsonb), call_permission = ?, header_format = ?, "
+                            + "auth_options = CAST(? AS jsonb), status = 'DRAFT', rejected_reason = NULL, updated_at = ? WHERE id = ?",
                     request.name(), request.language(), category, headerText, request.body(),
-                    blankToNull(request.footerText()), variablesJson, buttonsJson, callPermission, headerFormat, now, id);
+                    blankToNull(request.footerText()), variablesJson, buttonsJson, callPermission, headerFormat, authJson, now, id);
             if (!IMAGE.equals(headerFormat)) {
                 jdbc.update("DELETE FROM whatsapp_template_image WHERE template_id = ?", id);
             }
@@ -341,6 +392,9 @@ public class TemplateService {
     public Template enable(UserRef caller, UUID id, boolean on) {
         access.requireAdmin(caller);
         Template t = get(id);
+        if (on && t.authentication()) {
+            throw ApiException.badRequest("auth_not_sendable", "An Authentication template sends one-time codes only, so it is never shown to reps");
+        }
         if (on && !"APPROVED".equals(t.status())) {
             throw ApiException.conflict("not_approved", "Only an approved template can be shown to reps");
         }
@@ -363,6 +417,9 @@ public class TemplateService {
         Template t = get(id);
         if (!"APPROVED".equals(t.status())) {
             throw ApiException.conflict("not_approved", "Variables can be set on an approved template only");
+        }
+        if (t.authentication()) {
+            throw ApiException.badRequest("auth_no_variables", "An Authentication template's only variable is the code");
         }
         // The same checks as a new template, against the stored text and buttons
         List<Variable> checked = validate(new TemplateRequest(t.name(), t.language(), t.headerText(), t.body(), t.footerText(),
@@ -487,9 +544,66 @@ public class TemplateService {
         }
         String c = category.trim().toUpperCase();
         if (!CATEGORIES.contains(c)) {
-            throw ApiException.badRequest("bad_category", "The category is Utility or Marketing");
+            throw ApiException.badRequest("bad_category", "The category is Utility, Marketing or Authentication");
         }
         return c;
+    }
+
+    /**
+     * An Authentication request as it is stored: the name and language checked, the extras checked, and Meta's own wording
+     * in the body and footer (English; Meta uses its own words for the other languages). Header, variables, quick replies and
+     * the call request are dropped: Meta allows none of them on a code template.
+     */
+    static TemplateRequest authRequest(TemplateRequest r) {
+        if (r.name() == null || r.name().length() > 512 || !NAME.matcher(r.name()).matches()) {
+            throw ApiException.badRequest("bad_name", "The name uses lowercase letters, digits and underscores only");
+        }
+        if (r.language() == null || !LANGUAGES.contains(r.language())) {
+            throw ApiException.badRequest("bad_language", "The language is English (en) or Hindi (hi)");
+        }
+        AuthOptions a = validateAuth(r.auth());
+        return new TemplateRequest(r.name(), r.language(), null, authBody(a), authFooter(a), List.of(), AUTHENTICATION,
+                List.of(), false, TEXT, a);
+    }
+
+    /** The extras checked and tidied: expiry 1 to 90 or none, a known button type, a button text up to 25, the app for one-tap */
+    static AuthOptions validateAuth(AuthOptions a) {
+        AuthOptions in = a == null ? new AuthOptions(true, null, COPY_CODE, null, null, null) : a;
+        Integer expiry = in.expiryMinutes();
+        if (expiry != null && (expiry < 1 || expiry > MAX_EXPIRY_MINUTES)) {
+            throw ApiException.badRequest("bad_expiry", "The code expires after 1 to " + MAX_EXPIRY_MINUTES + " minutes, or leave it empty");
+        }
+        String type = in.otpType() == null || in.otpType().isBlank() ? COPY_CODE : in.otpType().trim().toUpperCase();
+        if (!COPY_CODE.equals(type) && !ONE_TAP.equals(type)) {
+            throw ApiException.badRequest("bad_otp_type", "The code button is Copy code or One-tap autofill");
+        }
+        String text = blankToNull(in.buttonText() == null ? null : in.buttonText().trim());
+        if (text != null && text.length() > MAX_BUTTON_TEXT) {
+            throw ApiException.badRequest("bad_button", "A button text is at most " + MAX_BUTTON_TEXT + " characters");
+        }
+        String pkg = null;
+        String hash = null;
+        if (ONE_TAP.equals(type)) {
+            pkg = in.packageName() == null ? "" : in.packageName().trim();
+            hash = in.signatureHash() == null ? "" : in.signatureHash().trim();
+            if (pkg.length() > 224 || !PACKAGE_NAME.matcher(pkg).matches()) {
+                throw ApiException.badRequest("bad_package_name", "One-tap autofill needs your Android app's package name, such as com.example.app");
+            }
+            if (!SIGNATURE_HASH.matcher(hash).matches()) {
+                throw ApiException.badRequest("bad_signature_hash", "One-tap autofill needs your app's 11-character signature hash");
+            }
+        }
+        return new AuthOptions(!Boolean.FALSE.equals(in.securityNote()), expiry, type, text, pkg, hash);
+    }
+
+    /** Meta's English body of a code template, as the app shows it */
+    static String authBody(AuthOptions a) {
+        return "{{1}} is your verification code." + (Boolean.TRUE.equals(a.securityNote()) ? " For your security, do not share this code." : "");
+    }
+
+    /** Meta's English expiry line, or none */
+    static String authFooter(AuthOptions a) {
+        return a.expiryMinutes() == null ? null : "This code expires in " + a.expiryMinutes() + (a.expiryMinutes() == 1 ? " minute." : " minutes.");
     }
 
     /** Checks the request and returns its variables. Throws a bad-request error that names the problem. */
@@ -582,6 +696,9 @@ public class TemplateService {
 
     /** With an image header, imageHandle is Meta's handle for the sample picture (its review needs one) */
     List<Map<String, Object>> components(Template t, String imageHandle) {
+        if (t.authentication()) {
+            return authComponents(t.auth() == null ? validateAuth(null) : t.auth());
+        }
         List<Map<String, Object>> components = new ArrayList<>();
         if (t.imageHeader()) {
             components.add(Map.of("type", "HEADER", "format", "IMAGE", "example", Map.of("header_handle", List.of(imageHandle))));
@@ -607,6 +724,75 @@ public class TemplateService {
             components.add(Map.of("type", "call_permission_request"));
         }
         return components;
+    }
+
+    /**
+     * Meta's components of a code template: the body says only whether the security note is added, the footer only the
+     * expiry minutes, and the one button is the code button (Meta writes the words).
+     */
+    public static List<Map<String, Object>> authComponents(AuthOptions a) {
+        List<Map<String, Object>> components = new ArrayList<>();
+        components.add(Map.of("type", "BODY", "add_security_recommendation", Boolean.TRUE.equals(a.securityNote())));
+        if (a.expiryMinutes() != null) {
+            components.add(Map.of("type", "FOOTER", "code_expiration_minutes", a.expiryMinutes()));
+        }
+        Map<String, Object> button = new LinkedHashMap<>();
+        button.put("type", "OTP");
+        button.put("otp_type", a.otpType());
+        if (a.buttonText() != null) {
+            button.put("text", a.buttonText());
+        }
+        if (ONE_TAP.equals(a.otpType())) {
+            button.put("supported_apps", List.of(Map.of("package_name", a.packageName(), "signature_hash", a.signatureHash())));
+        }
+        components.add(Map.of("type", "BUTTONS", "buttons", List.of(button)));
+        return components;
+    }
+
+    /**
+     * The extras of a code template as Meta lists it: the security note from the body's flag (or its English words), the
+     * expiry from the footer, and the button type, text and app from its OTP button (Meta may list it as a URL button
+     * whose address names the otp_type).
+     */
+    public static AuthOptions authFromMeta(JsonNode components) {
+        boolean note = false;
+        Integer expiry = null;
+        String type = COPY_CODE;
+        String text = null;
+        String pkg = null;
+        String hash = null;
+        for (JsonNode c : components) {
+            switch (c.path("type").asText("").toUpperCase()) {
+                case "BODY" -> note = c.path("add_security_recommendation").asBoolean(false)
+                        || c.path("text").asText("").toLowerCase(Locale.ROOT).contains("do not share");
+                case "FOOTER" -> {
+                    if (c.has("code_expiration_minutes")) {
+                        expiry = c.path("code_expiration_minutes").asInt();
+                    } else {
+                        Matcher m = Pattern.compile("(\\d+)").matcher(c.path("text").asText(""));
+                        expiry = m.find() ? Integer.valueOf(m.group(1)) : null;
+                    }
+                }
+                case "BUTTONS" -> {
+                    for (JsonNode b : c.path("buttons")) {
+                        String otp = b.path("otp_type").asText("");
+                        if (otp.isEmpty()) {
+                            Matcher m = Pattern.compile("otp_type=([A-Z_]+)").matcher(b.path("url").asText(""));
+                            otp = m.find() ? m.group(1) : "";
+                        }
+                        if (!otp.isEmpty()) {
+                            type = ONE_TAP.equalsIgnoreCase(otp) ? ONE_TAP : COPY_CODE;
+                            text = blankToNull(b.path("text").asText(null));
+                            JsonNode app = b.path("supported_apps").path(0);
+                            pkg = blankToNull(app.path("package_name").asText(b.path("package_name").asText(null)));
+                            hash = blankToNull(app.path("signature_hash").asText(b.path("signature_hash").asText(null)));
+                        }
+                    }
+                }
+                default -> { }
+            }
+        }
+        return new AuthOptions(note, expiry == null || expiry < 1 || expiry > MAX_EXPIRY_MINUTES ? null : expiry, type, text, pkg, hash);
     }
 
     /** Meta's status word to ours, or null for a status we don't track (FLAGGED, IN_APPEAL and the like) */
@@ -642,10 +828,11 @@ public class TemplateService {
         List<Map<String, Object>> existing = jdbc.queryForList(
                 "SELECT id FROM whatsapp_template WHERE meta_id = ? OR (waba_id = ? AND name = ? AND language = ?) LIMIT 1",
                 metaId, wabaId, name, language);
+        String authJson = AUTHENTICATION.equals(category) ? toJson(authFromMeta(t.path("components"))) : null;
         if (!existing.isEmpty()) {
             jdbc.update("UPDATE whatsapp_template SET meta_id = ?, status = ?, category = ?, header_format = ?, rejected_reason = ?, "
-                            + "synced_at = ?, updated_at = ? WHERE id = ?",
-                    metaId, status, category, headerFormat, reason, now, now, existing.get(0).get("id"));
+                            + "auth_options = COALESCE(CAST(? AS jsonb), auth_options), synced_at = ?, updated_at = ? WHERE id = ?",
+                    metaId, status, category, headerFormat, reason, authJson, now, now, existing.get(0).get("id"));
             return;
         }
         // Made in WhatsApp Manager: imported as a draft with no variables, so it is not offered until someone sets them
@@ -670,14 +857,21 @@ public class TemplateService {
                 default -> { }
             }
         }
+        if (authJson != null) {
+            // A code template keeps Meta's words as they are; its button is not a quick reply
+            AuthOptions a = authFromMeta(t.path("components"));
+            body = body.isBlank() ? authBody(a) : body;
+            footer = footer == null ? authFooter(a) : footer;
+            buttons.clear();
+        }
         if (body.isBlank()) {
             return;
         }
         jdbc.update("INSERT INTO whatsapp_template (tenant_id, waba_id, meta_id, name, language, category, header_text, body, footer_text, "
-                        + "buttons, call_permission, header_format, status, rejected_reason, enabled, synced_at, created_at, updated_at) "
-                        + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CAST(? AS jsonb), ?, ?, ?, ?, false, ?, ?, ?)",
+                        + "buttons, call_permission, header_format, auth_options, status, rejected_reason, enabled, synced_at, created_at, updated_at) "
+                        + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CAST(? AS jsonb), ?, ?, CAST(? AS jsonb), ?, ?, false, ?, ?, ?)",
                 tenant(), wabaId, metaId, name, language, category, IMAGE.equals(headerFormat) ? null : header, body, footer,
-                toJsonList(buttons), callPermission, headerFormat, status, reason, now, now, now);
+                toJsonList(buttons), callPermission, headerFormat, authJson, status, reason, now, now, now);
     }
 
     private Template get(UUID id) {
@@ -695,7 +889,23 @@ public class TemplateService {
                 rs.getString("footer_text"), variables(rs.getString("variables")), rs.getString("status"),
                 rs.getString("rejected_reason"), rs.getBoolean("enabled"), synced == null ? null : synced.toInstant(),
                 buttons(rs.getString("buttons")), rs.getBoolean("call_permission"), rs.getString("header_format"),
-                rs.getBoolean("has_image"));
+                rs.getBoolean("has_image"), authOptions(rs.getString("auth_options")));
+    }
+
+    private AuthOptions authOptions(String text) {
+        try {
+            return text == null ? null : json.readValue(text, AuthOptions.class);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private String toJson(AuthOptions auth) {
+        try {
+            return auth == null ? null : json.writeValueAsString(auth);
+        } catch (Exception e) {
+            throw new IllegalStateException("Could not store the code options");
+        }
     }
 
     private List<String> buttons(String text) {

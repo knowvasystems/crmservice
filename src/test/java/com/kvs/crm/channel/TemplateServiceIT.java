@@ -5,6 +5,7 @@ import com.kvs.core.tenancy.TenantContext;
 import com.kvs.crm.TestClockConfig;
 import com.kvs.crm.auth.service.UserDirectory.UserRef;
 import com.kvs.crm.channel.service.TemplateService;
+import com.kvs.crm.channel.service.TemplateService.AuthOptions;
 import com.kvs.crm.channel.service.TemplateService.TemplateRequest;
 import com.kvs.crm.channel.service.TemplateService.Variable;
 import com.kvs.crm.web.ApiException;
@@ -163,6 +164,92 @@ class TemplateServiceIT {
                 "INSERT INTO " + SCHEMA + ".whatsapp_template (tenant_id, waba_id, meta_id, name, language, category, body, variables, status, enabled) "
                         + "VALUES (?, ?, ?, ?, 'en', 'UTILITY', 'Hi {{1}}.', CAST('[]' AS jsonb), ?, false) RETURNING id",
                 UUID.class, TENANT, WABA, metaId, name, status);
+    }
+
+    // ---- Authentication templates (plan 14) ----
+
+    private static TemplateRequest authRequest(String name, AuthOptions auth) {
+        // The header, body, variables and quick replies an admin might send are dropped: Meta writes a code template's words
+        return new TemplateRequest(name, "en", "Ignored header", "Ignored body {{1}}", "Ignored footer",
+                List.of(new Variable(1, "CUSTOMER_FIRST_NAME", "Asha")), "AUTHENTICATION", List.of("Yes"), true, null, auth);
+    }
+
+    @Test
+    void anAuthenticationTemplateIsSavedWithMetasWordingAndItsExtras() {
+        var saved = TENANT_CALL(() -> templates.save(admin, null,
+                authRequest("verify_code", new AuthOptions(true, 10, "copy_code", " Copy code ", null, null))));
+
+        assertThat(saved.category()).isEqualTo("AUTHENTICATION");
+        assertThat(saved.status()).isEqualTo("DRAFT");
+        assertThat(saved.body()).isEqualTo("{{1}} is your verification code. For your security, do not share this code.");
+        assertThat(saved.footerText()).isEqualTo("This code expires in 10 minutes.");
+        assertThat(saved.headerText()).isNull();
+        assertThat(saved.variables()).isEmpty();
+        assertThat(saved.buttons()).isEmpty();
+        assertThat(saved.callPermission()).isFalse();
+        assertThat(saved.complete()).isTrue();
+        assertThat(saved.auth()).isEqualTo(new AuthOptions(true, 10, "COPY_CODE", "Copy code", null, null));
+    }
+
+    @Test
+    void anAuthenticationTemplateGoesToMetaAsASecurityFlagAnExpiryAndACodeButton() throws Exception {
+        var copy = TemplateService.authComponents(new AuthOptions(false, 5, "COPY_CODE", "Copy code", null, null));
+        assertThat((Object) json.valueToTree(copy)).isEqualTo(json.readTree("[{\"type\":\"BODY\",\"add_security_recommendation\":false},"
+                + "{\"type\":\"FOOTER\",\"code_expiration_minutes\":5},"
+                + "{\"type\":\"BUTTONS\",\"buttons\":[{\"type\":\"OTP\",\"otp_type\":\"COPY_CODE\",\"text\":\"Copy code\"}]}]"));
+
+        var oneTap = TemplateService.authComponents(new AuthOptions(true, null, "ONE_TAP", null, "com.example.app", "K8a/AINcGX7"));
+        assertThat((Object) json.valueToTree(oneTap)).isEqualTo(json.readTree("[{\"type\":\"BODY\",\"add_security_recommendation\":true},"
+                + "{\"type\":\"BUTTONS\",\"buttons\":[{\"type\":\"OTP\",\"otp_type\":\"ONE_TAP\","
+                + "\"supported_apps\":[{\"package_name\":\"com.example.app\",\"signature_hash\":\"K8a/AINcGX7\"}]}]}]"));
+    }
+
+    @Test
+    void anAuthenticationTemplateChecksItsExpiryAndTheAppForOneTap() {
+        assertThatThrownBy(() -> TENANT_CALL(() -> templates.save(admin, null,
+                authRequest("verify_a", new AuthOptions(true, 91, "COPY_CODE", null, null, null)))))
+                .isInstanceOf(ApiException.class).hasMessageContaining("90 minutes");
+        assertThatThrownBy(() -> TENANT_CALL(() -> templates.save(admin, null,
+                authRequest("verify_b", new AuthOptions(true, null, "ONE_TAP", null, null, null)))))
+                .isInstanceOf(ApiException.class).hasMessageContaining("package name");
+        assertThatThrownBy(() -> TENANT_CALL(() -> templates.save(admin, null,
+                authRequest("verify_c", new AuthOptions(true, null, "ONE_TAP", null, "com.example.app", "short")))))
+                .isInstanceOf(ApiException.class).hasMessageContaining("signature hash");
+        assertThatThrownBy(() -> TENANT_CALL(() -> templates.save(admin, null,
+                authRequest("verify_d", new AuthOptions(true, null, "ZERO_TAP", null, null, null)))))
+                .isInstanceOf(ApiException.class).hasMessageContaining("Copy code or One-tap");
+    }
+
+    @Test
+    void anApprovedAuthenticationTemplateIsNeverOfferedForALead() {
+        UUID id = insert("verify_code", "APPROVED", "105");
+        jdbc.update("UPDATE " + SCHEMA + ".whatsapp_template SET category = 'AUTHENTICATION', enabled = true, "
+                + "body = '{{1}} is your verification code.' WHERE id = ?", id);
+
+        assertThat(TENANT_CALL(() -> templates.approvedFor(WABA))).isEmpty();
+        assertThat(TENANT_CALL(() -> templates.available(admin))).isEmpty();
+        assertThat(TENANT_CALL(() -> templates.sendable(id, WABA))).isEmpty();
+        assertThat(TENANT_CALL(() -> templates.approvedNamed(WABA, "verify_code", "en"))).isEmpty();
+        assertThatThrownBy(() -> TENANT_CALL(() -> templates.enable(admin, id, true)))
+                .isInstanceOf(ApiException.class).hasMessageContaining("never shown to reps");
+    }
+
+    @Test
+    void anAuthenticationTemplateFromMetaKeepsItsExtras() throws Exception {
+        var listed = json.readTree("""
+                [{"type":"BODY","text":"*{{1}}* is your verification code. For your security, do not share this code.","add_security_recommendation":true},
+                 {"type":"FOOTER","text":"This code expires in 15 minutes."},
+                 {"type":"BUTTONS","buttons":[{"type":"URL","text":"Copy code","url":"https://www.whatsapp.com/otp/code/?otp_type=COPY_CODE&code=otp{{1}}"}]}]
+                """);
+        assertThat(TemplateService.authFromMeta(listed)).isEqualTo(new AuthOptions(true, 15, "COPY_CODE", "Copy code", null, null));
+
+        var oneTap = json.readTree("""
+                [{"type":"BODY","text":"{{1}} is your verification code."},
+                 {"type":"BUTTONS","buttons":[{"type":"OTP","otp_type":"ONE_TAP","text":"Copy code",
+                   "supported_apps":[{"package_name":"com.example.app","signature_hash":"K8a/AINcGX7"}]}]}]
+                """);
+        assertThat(TemplateService.authFromMeta(oneTap))
+                .isEqualTo(new AuthOptions(false, null, "ONE_TAP", "Copy code", "com.example.app", "K8a/AINcGX7"));
     }
 
     private static <T> T TENANT_CALL(java.util.function.Supplier<T> call) {
