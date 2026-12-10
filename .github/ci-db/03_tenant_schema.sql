@@ -52,6 +52,25 @@ CREATE TABLE rep_shift (
 );
 CREATE INDEX ix_rep_shift_user ON rep_shift(user_id, day_of_week);
 
+-- ===== business hours (docs/plans/18-second-tenant.md, S4): when the tenant is open, in IST =====
+-- The first-reply SLA clock runs only inside these hours, and a customer who writes outside them is told when it opens next.
+-- Each rep's own shift is rep_shift above. One row for each ISO weekday (1 = Monday ... 7 = Sunday); open_time and close_time
+-- both NULL means closed that day. A tenant starts with Monday to Saturday 10:00-19:00 and Sunday closed, which is what the
+-- service did before the hours were a table. Edited in Settings > Hours (admins). A day with no row is closed; a table with no
+-- open day at all is read as the default hours, so a mistake can't stop routing.
+CREATE TABLE business_hours (
+    day_of_week  smallint    PRIMARY KEY CHECK (day_of_week BETWEEN 1 AND 7),
+    open_time    time,
+    close_time   time,
+    updated_by   uuid,                                -- the admin who last saved it; empty on the seeded rows
+    updated_at   timestamptz NOT NULL DEFAULT now(),
+    CONSTRAINT business_hours_pair_check  CHECK ((open_time IS NULL) = (close_time IS NULL)),
+    CONSTRAINT business_hours_order_check CHECK (open_time IS NULL OR (open_time < close_time AND close_time < time '24:00:00'))
+);
+INSERT INTO business_hours (day_of_week, open_time, close_time) VALUES
+    (1, '10:00', '19:00'), (2, '10:00', '19:00'), (3, '10:00', '19:00'), (4, '10:00', '19:00'), (5, '10:00', '19:00'),
+    (6, '10:00', '19:00'), (7, NULL, NULL);
+
 CREATE TABLE skill (
     id         uuid         PRIMARY KEY DEFAULT gen_random_uuid(),
     tenant_id  varchar(100) NOT NULL,
@@ -79,6 +98,7 @@ CREATE TABLE contacts (
     email             text,
     city              text,                               -- lead routing addition
     language          text,                               -- lead routing addition: a skill code
+    delivery_address  text,                               -- the delivery address saved from a product lead ("Save address to contact")
     consent_at        timestamptz,                        -- first inbound message = consent to be contacted
     created_at        timestamptz  NOT NULL DEFAULT now(),
     updated_at        timestamptz  NOT NULL DEFAULT now(),
@@ -298,6 +318,7 @@ CREATE TABLE IF NOT EXISTS bot_settings (
     label_other        text         NOT NULL,
     product_question   text         NOT NULL,
     branch_question    text,                          -- asked when the tenant has 2+ active branches; NULL = the built-in text
+    after_hours_text   text,                          -- the reply to a new lead outside hours; NULL = the built-in text
     updated_at         timestamptz  NOT NULL DEFAULT now(),
     updated_by         text
 );
@@ -508,7 +529,42 @@ CREATE TABLE settings_audit (
     changed_at  timestamptz NOT NULL DEFAULT now()
 );
 
--- ===== channel settings: the tenant's Exotel ExoPhones (not tied to a branch; the URL secret is in common.channel_secret) =====
+-- ===== channel settings: the tenant's Meta app values and Exotel URL secret, encrypted (docs/plans/09-channel-settings.md, 18-second-tenant.md) =====
+-- The public webhooks read these for every tenant before they know whose event it is, so each tenant's secrets sit in its own schema.
+CREATE TABLE channel_secret (
+    provider       text        NOT NULL CHECK (provider IN ('WHATSAPP','EXOTEL')),
+    name           text        NOT NULL CHECK (name IN ('app_id','app_secret','verify_token','url_secret')),
+    value_enc      text        NOT NULL,   -- "v1:<iv>:<ciphertext+tag>" (AES-256-GCM, CRM_ENCRYPTION_KEY)
+    previous_enc   text,                   -- the value before the last rotation, still accepted until previous_until
+    previous_until timestamptz,
+    updated_by     uuid        NOT NULL,
+    updated_at     timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (provider, name)
+);
+
+-- ===== tenant settings that are not secrets: the WhatsApp Billing tab's two switches (docs/plans/18-second-tenant.md, B2) =====
+-- Each tenant chooses its own, so they sit in its schema. The service's public address is not here: it is one value for the
+-- whole platform, in common.platform_setting.
+CREATE TABLE tenant_setting (
+    name        text        PRIMARY KEY CHECK (name IN ('billing_template_outside_window', 'billing_spend_alert')),
+    value       text        NOT NULL,
+    updated_by  uuid        NOT NULL,
+    updated_at  timestamptz NOT NULL DEFAULT now()
+);
+
+-- ===== which WhatsApp template a system message uses (docs/plans/18-second-tenant.md, B4) =====
+-- A tenant's templates have the names it gave them in its own WhatsApp account, so the name each system message uses is the
+-- tenant's. A purpose with no row here uses the default name from application.yml (crm.booking.templates.*,
+-- crm.password-recovery.template) or the built-in one, so a tenant that sets nothing behaves as before.
+CREATE TABLE template_binding (
+    purpose        text        PRIMARY KEY CHECK (purpose IN ('BOOKING_CONFIRMATION', 'BOOKING_RESCHEDULED', 'BOOKING_REMINDER',
+                                                              'BOOKING_CANCELLED', 'PASSWORD_RECOVERY', 'CALL_CONSENT_HI', 'MISSED_CALL_CALLBACK')),
+    template_name  text        NOT NULL CHECK (template_name ~ '^[a-z0-9_]+$' AND char_length(template_name) <= 512),
+    updated_by     uuid        NOT NULL,
+    updated_at     timestamptz NOT NULL DEFAULT now()
+);
+
+-- ===== channel settings: the tenant's Exotel ExoPhones (not tied to a branch; the URL secret is in channel_secret above) =====
 CREATE TABLE exotel_config (
     id                                  uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     exophone                            text        NOT NULL UNIQUE CHECK (exophone ~ '^\+[0-9]{8,15}$'),
@@ -518,19 +574,34 @@ CREATE TABLE exotel_config (
     updated_at  timestamptz NOT NULL DEFAULT now()
 );
 
+-- ===== who changed which user, and when (no passwords): the tenant's own log (docs/plans/18-second-tenant.md, S6).
+-- Before release 2.3 this was common.user_audit; release-2.3/2026-12-18-user-audit-tenant-schema.sql copies the rows. =====
+CREATE TABLE user_audit (
+    id          uuid         PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id   varchar(100) NOT NULL,
+    actor_id    uuid,
+    target_id   uuid         NOT NULL,
+    action      text         NOT NULL CHECK (action IN ('CREATED','RESET','DEACTIVATED','REACTIVATED','ROLE_CHANGED','PASSWORD_CHANGED','DETAILS_CHANGED','PASSWORD_RECOVERED')),
+    created_at  timestamptz  NOT NULL DEFAULT now()
+);
+CREATE INDEX ix_user_audit_target ON user_audit(target_id, created_at);
+
 -- ===== booking: doctors, their weekly hours and time off =====
 CREATE TABLE IF NOT EXISTS doctor (
     id            uuid         PRIMARY KEY DEFAULT gen_random_uuid(),
     tenant_id     varchar(100) NOT NULL,
     name          text         NOT NULL,          -- "Dr Anjali Mehta"
-    speciality    text         NOT NULL,          -- matches a PRODUCT skill code, so routing and the bot reuse it
+    speciality    text         NOT NULL,          -- its code (lowercase, hyphens: "General physician" -> general-physician) is a PRODUCT skill code: the flow and the bot offer it for that product
     languages     text[]       NOT NULL DEFAULT '{}',
     slot_minutes  int          NOT NULL DEFAULT 15 CHECK (slot_minutes BETWEEN 5 AND 120),
     fee           numeric(12,2),
     active        boolean      NOT NULL DEFAULT true,
     user_id       uuid         REFERENCES common.users(id),   -- later: a doctor who signs in
-    created_at    timestamptz  NOT NULL DEFAULT now()
+    created_at    timestamptz  NOT NULL DEFAULT now(),
+    branch_id     uuid         NOT NULL REFERENCES branch(id),  -- the one branch the doctor works at (README terms); lists and the flow filter by it
+    deleted_at    timestamptz                                   -- set when a manager deletes the doctor (soft delete: appointments keep their doctor)
 );
+CREATE INDEX IF NOT EXISTS ix_doctor_branch ON doctor(branch_id);
 
 CREATE TABLE IF NOT EXISTS doctor_schedule (       -- weekly hours; several blocks a day allowed (morning, evening)
     id            uuid         PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -708,3 +779,21 @@ CREATE TABLE IF NOT EXISTS broadcast_recipient (
 );
 CREATE INDEX IF NOT EXISTS ix_broadcast_recipient_status  ON broadcast_recipient(broadcast_id, status);
 CREATE INDEX IF NOT EXISTS ix_broadcast_recipient_contact ON broadcast_recipient(contact_id, created_at DESC);
+
+-- (migration release-2.7/2026-12-29-broadcast-status-wait.sql; docs/plans/17-broadcasts.md)
+-- A Meta status (delivered, read, failed) can arrive before the send job has written Meta's message id on the recipient
+-- row. It waits here until the id is written. The in-flight index finds rows claimed for sending without Meta's id yet.
+CREATE TABLE IF NOT EXISTS broadcast_status_wait (
+    id           uuid         PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id    varchar(100) NOT NULL,
+    message_id   text         NOT NULL,                 -- Meta's wamid, not on any recipient row yet
+    status       text         NOT NULL CHECK (status IN ('delivered','read','failed')),
+    error_code   int,
+    error_title  text,
+    happened_at  timestamptz  NOT NULL,                 -- Meta's time for the status
+    created_at   timestamptz  NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS ix_broadcast_status_wait_message ON broadcast_status_wait(message_id);
+CREATE INDEX IF NOT EXISTS ix_broadcast_status_wait_created ON broadcast_status_wait(created_at);
+CREATE INDEX IF NOT EXISTS ix_broadcast_recipient_in_flight ON broadcast_recipient(sent_at)
+    WHERE status = 'pending' AND message_id IS NULL;
